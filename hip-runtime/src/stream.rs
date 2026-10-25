@@ -88,7 +88,9 @@ impl Drop for HipStream {
 impl Default for HipStream {
     fn default() -> Self {
         // Return a handle to the null stream (no cleanup needed).
-        Self { stream: std::ptr::null_mut() }
+        Self {
+            stream: std::ptr::null_mut(),
+        }
     }
 }
 
@@ -164,9 +166,7 @@ impl HipEvent {
     /// `hip_event_disable_timing`).
     pub fn elapsed_ms(&self, start: &HipEvent) -> Result<f32> {
         let mut ms = 0.0f32;
-        check_hip(unsafe {
-            hip_runtime::hipEventElapsedTime(&mut ms, start.event, self.event)
-        })?;
+        check_hip(unsafe { hip_runtime::hipEventElapsedTime(&mut ms, start.event, self.event) })?;
         Ok(ms)
     }
 

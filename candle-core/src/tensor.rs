@@ -676,6 +676,7 @@ impl Tensor {
             Storage::Cpu(cpu_storage) => from_cpu_storage(cpu_storage),
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
+            Storage::Rocm(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
         }
     }
 
@@ -1948,6 +1949,7 @@ impl Tensor {
             Storage::Cpu(storage) => from_cpu_storage(storage),
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
+            Storage::Rocm(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
         }
     }
 
@@ -1979,6 +1981,7 @@ impl Tensor {
             Storage::Cpu(storage) => from_cpu_storage(storage),
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
+            Storage::Rocm(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
         }
     }
 
@@ -2020,6 +2023,7 @@ impl Tensor {
             Storage::Cpu(storage) => from_cpu_storage(storage),
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
+            Storage::Rocm(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
         }
     }
 
@@ -2378,6 +2382,12 @@ impl Tensor {
                 }
                 (Storage::Cuda(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
                 (Storage::Metal(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
+                (Storage::Rocm(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
+                (Storage::Rocm(storage), Device::Rocm(rocm)) => {
+                    use crate::backend::{BackendDevice, BackendStorage};
+                    let cpu = storage.to_cpu_storage()?;
+                    Storage::Rocm(rocm.storage_from_cpu_storage(&cpu)?)
+                }
                 (Storage::Cuda(storage), Device::Cuda(cuda)) => {
                     // can't clone storage if it's the same device because of the underlying device ptr
                     let dst_storage = storage.transfer_to_device(cuda)?;

@@ -19,7 +19,11 @@ impl<T: Copy> DeviceBuffer<T> {
         let bytes = len * std::mem::size_of::<T>();
         let mut ptr = std::ptr::null_mut();
         check_hip(unsafe { hip_runtime::hipMalloc(&mut ptr, bytes) })?;
-        Ok(Self { ptr, len, _phantom: PhantomData })
+        Ok(Self {
+            ptr,
+            len,
+            _phantom: PhantomData,
+        })
     }
 
     /// Allocate zero-initialized GPU memory.

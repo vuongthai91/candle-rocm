@@ -20,6 +20,8 @@ candle-metal-kernels = { workspace = true, optional = true }
 objc2-metal = { workspace = true, optional = true }
 objc2-foundation = { workspace = true, optional = true }
 cudarc = { workspace = true, optional = true }
+hip-runtime = { path = "../hip-runtime", optional = true }
+hip-sys = { path = "../hip-sys", optional = true }
 gemm = { workspace = true }
 half = { workspace = true, features = ["zerocopy"] }
 float8 = { workspace = true }
@@ -62,6 +64,7 @@ metal = [
     "candle-ug?/metal",
 ]
 metal-debug-labels = ["metal", "candle-metal-kernels/debug-labels"]
+rocm = ["dep:hip-runtime", "dep:hip-sys"]
 ug = ["dep:candle-ug"]
 
 [[bench]]

@@ -31,13 +31,21 @@ impl HipRng {
         }
 
         let module = HipModule::load(&hsaco)?;
-        Ok(Self { module, seed, offset: 0 })
+        Ok(Self {
+            module,
+            seed,
+            offset: 0,
+        })
     }
 
     /// Load from a pre-compiled .hsaco file.
     pub fn from_hsaco(seed: u64, hsaco: &Path) -> Result<Self> {
         let module = HipModule::load(hsaco)?;
-        Ok(Self { module, seed, offset: 0 })
+        Ok(Self {
+            module,
+            seed,
+            offset: 0,
+        })
     }
 
     pub fn set_seed(&mut self, seed: u64) {

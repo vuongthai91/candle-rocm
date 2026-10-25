@@ -258,6 +258,10 @@ impl Tensor {
                     Device::Cuda(_) => {
                         return Err(Error::Msg("CUDA support not compiled".to_string()));
                     }
+                    Device::Rocm(device) => {
+                        let storage = device.storage_from_bytes(data, dtype)?;
+                        Storage::Rocm(storage)
+                    }
                     #[cfg(feature = "metal")]
                     Device::Metal(device) => {
                         let buffer = device
@@ -377,6 +381,10 @@ fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
         #[cfg(not(feature = "metal"))]
         Device::Metal(_) => {
             return Err(Error::Msg("Metal support not compiled".to_string()));
+        }
+        Device::Rocm(device) => {
+            let storage = device.storage_from_bytes(data, dtype)?;
+            Storage::Rocm(storage)
         }
     };
 

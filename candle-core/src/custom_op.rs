@@ -32,6 +32,19 @@ pub trait CustomOp1 {
         ))
     }
 
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
+    }
+
     /// This function takes as argument the argument `arg` used in the forward pass, the result
     /// produced by the forward operation `res` and the gradient of the result `grad_res`.
     /// The function should return the gradient of the argument.
@@ -79,6 +92,19 @@ pub trait CustomOp2 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
     }
 
     fn bwd(
@@ -137,6 +163,19 @@ pub trait CustomOp3 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
     }
 
     fn bwd(
@@ -270,6 +309,19 @@ pub trait InplaceOp1 {
             format!("no metal implementation for {}", self.name()).into(),
         ))
     }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
+    }
 }
 
 pub trait InplaceOp2 {
@@ -300,6 +352,19 @@ pub trait InplaceOp2 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
     }
 }
 
@@ -348,6 +413,19 @@ pub trait InplaceOp3 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
     }
 }
 
@@ -455,6 +533,19 @@ impl InplaceOp1 for UgIOp1 {
         encoder.dispatch_threads(grid_dims, group_dims);
 
         Ok(())
+    }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
     }
 
     #[cfg(feature = "cuda")]

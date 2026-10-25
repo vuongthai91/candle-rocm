@@ -33,22 +33,30 @@ impl RocBlas {
         c: &mut DeviceBuffer<f32>,
         ldc: usize,
     ) -> Result<()> {
-        let op = |t| if t {
-            rocblas::rocblas_operation::rocblas_operation_transpose
-        } else {
-            rocblas::rocblas_operation::rocblas_operation_none
+        let op = |t| {
+            if t {
+                rocblas::rocblas_operation::rocblas_operation_transpose
+            } else {
+                rocblas::rocblas_operation::rocblas_operation_none
+            }
         };
 
         check_rocblas(unsafe {
             rocblas::rocblas_sgemm(
                 self.handle,
-                op(trans_a), op(trans_b),
-                m as i32, n as i32, k as i32,
+                op(trans_a),
+                op(trans_b),
+                m as i32,
+                n as i32,
+                k as i32,
                 &alpha,
-                a.as_void_ptr(), lda as i32,
-                b.as_void_ptr(), ldb as i32,
+                a.as_void_ptr(),
+                lda as i32,
+                b.as_void_ptr(),
+                ldb as i32,
                 &beta,
-                c.as_void_ptr() as *mut _, ldc as i32,
+                c.as_void_ptr() as *mut _,
+                ldc as i32,
             )
         })
     }
@@ -74,22 +82,33 @@ impl RocBlas {
         stride_c: i64,
         batch_count: usize,
     ) -> Result<()> {
-        let op = |t| if t {
-            rocblas::rocblas_operation::rocblas_operation_transpose
-        } else {
-            rocblas::rocblas_operation::rocblas_operation_none
+        let op = |t| {
+            if t {
+                rocblas::rocblas_operation::rocblas_operation_transpose
+            } else {
+                rocblas::rocblas_operation::rocblas_operation_none
+            }
         };
 
         check_rocblas(unsafe {
             rocblas::rocblas_sgemm_strided_batched(
                 self.handle,
-                op(trans_a), op(trans_b),
-                m as i32, n as i32, k as i32,
+                op(trans_a),
+                op(trans_b),
+                m as i32,
+                n as i32,
+                k as i32,
                 &alpha,
-                a.as_void_ptr(), lda as i32, stride_a,
-                b.as_void_ptr(), ldb as i32, stride_b,
+                a.as_void_ptr(),
+                lda as i32,
+                stride_a,
+                b.as_void_ptr(),
+                ldb as i32,
+                stride_b,
                 &beta,
-                c.as_void_ptr() as *mut _, ldc as i32, stride_c,
+                c.as_void_ptr() as *mut _,
+                ldc as i32,
+                stride_c,
                 batch_count as i32,
             )
         })
@@ -115,21 +134,29 @@ impl RocBlas {
         c: *mut std::ffi::c_void,
         ldc: usize,
     ) -> Result<()> {
-        let op = |t| if t {
-            rocblas::rocblas_operation::rocblas_operation_transpose
-        } else {
-            rocblas::rocblas_operation::rocblas_operation_none
+        let op = |t| {
+            if t {
+                rocblas::rocblas_operation::rocblas_operation_transpose
+            } else {
+                rocblas::rocblas_operation::rocblas_operation_none
+            }
         };
 
         check_rocblas(rocblas::rocblas_sgemm(
             self.handle,
-            op(trans_a), op(trans_b),
-            m as i32, n as i32, k as i32,
+            op(trans_a),
+            op(trans_b),
+            m as i32,
+            n as i32,
+            k as i32,
             &alpha,
-            a, lda as i32,
-            b, ldb as i32,
+            a,
+            lda as i32,
+            b,
+            ldb as i32,
             &beta,
-            c, ldc as i32,
+            c,
+            ldc as i32,
         ))
     }
 
@@ -157,21 +184,32 @@ impl RocBlas {
         stride_c: i64,
         batch_count: usize,
     ) -> Result<()> {
-        let op = |t| if t {
-            rocblas::rocblas_operation::rocblas_operation_transpose
-        } else {
-            rocblas::rocblas_operation::rocblas_operation_none
+        let op = |t| {
+            if t {
+                rocblas::rocblas_operation::rocblas_operation_transpose
+            } else {
+                rocblas::rocblas_operation::rocblas_operation_none
+            }
         };
 
         check_rocblas(rocblas::rocblas_sgemm_strided_batched(
             self.handle,
-            op(trans_a), op(trans_b),
-            m as i32, n as i32, k as i32,
+            op(trans_a),
+            op(trans_b),
+            m as i32,
+            n as i32,
+            k as i32,
             &alpha,
-            a, lda as i32, stride_a,
-            b, ldb as i32, stride_b,
+            a,
+            lda as i32,
+            stride_a,
+            b,
+            ldb as i32,
+            stride_b,
             &beta,
-            c, ldc as i32, stride_c,
+            c,
+            ldc as i32,
+            stride_c,
             batch_count as i32,
         ))
     }
@@ -190,30 +228,38 @@ impl RocBlas {
         m: usize,
         n: usize,
         k: usize,
-        alpha: u16,  // f16 bits
+        alpha: u16, // f16 bits
         a: *const std::ffi::c_void,
         lda: usize,
         b: *const std::ffi::c_void,
         ldb: usize,
-        beta: u16,   // f16 bits
+        beta: u16, // f16 bits
         c: *mut std::ffi::c_void,
         ldc: usize,
     ) -> Result<()> {
-        let op = |t| if t {
-            rocblas::rocblas_operation::rocblas_operation_transpose
-        } else {
-            rocblas::rocblas_operation::rocblas_operation_none
+        let op = |t| {
+            if t {
+                rocblas::rocblas_operation::rocblas_operation_transpose
+            } else {
+                rocblas::rocblas_operation::rocblas_operation_none
+            }
         };
 
         check_rocblas(rocblas::rocblas_hgemm(
             self.handle,
-            op(trans_a), op(trans_b),
-            m as i32, n as i32, k as i32,
+            op(trans_a),
+            op(trans_b),
+            m as i32,
+            n as i32,
+            k as i32,
             &alpha as *const u16 as *const std::ffi::c_void,
-            a, lda as i32,
-            b, ldb as i32,
+            a,
+            lda as i32,
+            b,
+            ldb as i32,
             &beta as *const u16 as *const std::ffi::c_void,
-            c, ldc as i32,
+            c,
+            ldc as i32,
         ))
     }
 
@@ -241,21 +287,32 @@ impl RocBlas {
         stride_c: i64,
         batch_count: usize,
     ) -> Result<()> {
-        let op = |t| if t {
-            rocblas::rocblas_operation::rocblas_operation_transpose
-        } else {
-            rocblas::rocblas_operation::rocblas_operation_none
+        let op = |t| {
+            if t {
+                rocblas::rocblas_operation::rocblas_operation_transpose
+            } else {
+                rocblas::rocblas_operation::rocblas_operation_none
+            }
         };
 
         check_rocblas(rocblas::rocblas_hgemm_strided_batched(
             self.handle,
-            op(trans_a), op(trans_b),
-            m as i32, n as i32, k as i32,
+            op(trans_a),
+            op(trans_b),
+            m as i32,
+            n as i32,
+            k as i32,
             &alpha as *const u16 as *const std::ffi::c_void,
-            a, lda as i32, stride_a,
-            b, ldb as i32, stride_b,
+            a,
+            lda as i32,
+            stride_a,
+            b,
+            ldb as i32,
+            stride_b,
             &beta as *const u16 as *const std::ffi::c_void,
-            c, ldc as i32, stride_c,
+            c,
+            ldc as i32,
+            stride_c,
             batch_count as i32,
         ))
     }
@@ -288,21 +345,32 @@ impl RocBlas {
         ldc: usize,
         compute_type: rocblas::rocblas_compute_type,
     ) -> Result<()> {
-        let op = |t| if t {
-            rocblas::rocblas_operation::rocblas_operation_transpose
-        } else {
-            rocblas::rocblas_operation::rocblas_operation_none
+        let op = |t| {
+            if t {
+                rocblas::rocblas_operation::rocblas_operation_transpose
+            } else {
+                rocblas::rocblas_operation::rocblas_operation_none
+            }
         };
 
         check_rocblas(rocblas::rocblas_gemm_ex(
             self.handle,
-            op(trans_a), op(trans_b),
-            m as i32, n as i32, k as i32,
+            op(trans_a),
+            op(trans_b),
+            m as i32,
+            n as i32,
+            k as i32,
             alpha,
-            a, a_type, lda as i32,
-            b, b_type, ldb as i32,
+            a,
+            a_type,
+            lda as i32,
+            b,
+            b_type,
+            ldb as i32,
             beta,
-            c, c_type, ldc as i32,
+            c,
+            c_type,
+            ldc as i32,
             compute_type,
         ))
     }
@@ -335,21 +403,35 @@ impl RocBlas {
         batch_count: usize,
         compute_type: rocblas::rocblas_compute_type,
     ) -> Result<()> {
-        let op = |t| if t {
-            rocblas::rocblas_operation::rocblas_operation_transpose
-        } else {
-            rocblas::rocblas_operation::rocblas_operation_none
+        let op = |t| {
+            if t {
+                rocblas::rocblas_operation::rocblas_operation_transpose
+            } else {
+                rocblas::rocblas_operation::rocblas_operation_none
+            }
         };
 
         check_rocblas(rocblas::rocblas_gemm_strided_batched_ex(
             self.handle,
-            op(trans_a), op(trans_b),
-            m as i32, n as i32, k as i32,
+            op(trans_a),
+            op(trans_b),
+            m as i32,
+            n as i32,
+            k as i32,
             alpha,
-            a, a_type, lda as i32, stride_a,
-            b, b_type, ldb as i32, stride_b,
+            a,
+            a_type,
+            lda as i32,
+            stride_a,
+            b,
+            b_type,
+            ldb as i32,
+            stride_b,
             beta,
-            c, c_type, ldc as i32, stride_c,
+            c,
+            c_type,
+            ldc as i32,
+            stride_c,
             batch_count as i32,
             compute_type,
         ))
