@@ -3,6 +3,8 @@ members = [
     "candle-core",
     "candle-nn",
     "candle-transformers",
+    "hip-sys",
+    "hip-runtime",
 ]
 exclude = [
     "candle-book",
