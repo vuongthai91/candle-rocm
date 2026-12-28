@@ -3,8 +3,60 @@
 use crate::error::{check_hip, Result};
 use crate::stream::HipStream;
 use hip_sys::hip_runtime::{self, hipMemcpyKind};
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::sync::Mutex;
+
+/// Reuse pool for device buffers, keyed by exact byte size.
+///
+/// `hipMalloc` and `hipFree` both device-synchronize, and the backend
+/// allocates a fresh buffer for nearly every op result — hundreds per
+/// transformer step — so raw allocator calls serialize the whole pipeline.
+/// Recycling freed same-size pointers keeps allocation off the critical path.
+///
+/// Race safety: every launch and copy in this runtime runs on the in-order
+/// default stream or blocks until complete, so reusing a freed pointer for
+/// the next op of the same size is stream-ordered — the same single-stream
+/// assumption a caching allocator on one stream makes.
+struct BufferPool {
+    free: HashMap<usize, Vec<usize>>,
+    pooled_bytes: usize,
+}
+
+/// Ceiling on memory held by the pool. Pooled memory stays `hipMalloc`ed, so
+/// this must stay well below the 16 GiB of an RX 6900 XT beside the resident
+/// weights and activations.
+const POOL_MAX_BYTES: usize = 2 << 30;
+const POOL_MAX_PER_BUCKET: usize = 64;
+
+static POOL: Mutex<Option<BufferPool>> = Mutex::new(None);
+
+fn pool_take(bytes: usize) -> Option<usize> {
+    let mut guard = POOL.lock().unwrap();
+    let pool = guard.get_or_insert_with(|| BufferPool {
+        free: HashMap::new(),
+        pooled_bytes: 0,
+    });
+    let ptr = pool.free.get_mut(&bytes)?.pop()?;
+    pool.pooled_bytes -= bytes;
+    Some(ptr)
+}
+
+fn pool_give(bytes: usize, ptr: usize) {
+    let mut guard = POOL.lock().unwrap();
+    let pool = guard.get_or_insert_with(|| BufferPool {
+        free: HashMap::new(),
+        pooled_bytes: 0,
+    });
+    let bucket_full = pool.free.get(&bytes).is_some_and(|v| v.len() >= POOL_MAX_PER_BUCKET);
+    if pool.pooled_bytes + bytes > POOL_MAX_BYTES || bucket_full {
+        unsafe { hip_runtime::hipFree(ptr as *mut std::ffi::c_void) };
+        return;
+    }
+    pool.free.entry(bytes).or_default().push(ptr);
+    pool.pooled_bytes += bytes;
+}
 
 /// Typed GPU memory buffer with RAII.
 pub struct DeviceBuffer<T> {
@@ -17,8 +69,14 @@ impl<T: Copy> DeviceBuffer<T> {
     /// Allocate uninitialized GPU memory for `len` elements.
     pub fn alloc(len: usize) -> Result<Self> {
         let bytes = len * std::mem::size_of::<T>();
-        let mut ptr = std::ptr::null_mut();
-        check_hip(unsafe { hip_runtime::hipMalloc(&mut ptr, bytes) })?;
+        let ptr = match pool_take(bytes) {
+            Some(ptr) => ptr as *mut std::ffi::c_void,
+            None => {
+                let mut ptr = std::ptr::null_mut();
+                check_hip(unsafe { hip_runtime::hipMalloc(&mut ptr, bytes) })?;
+                ptr
+            }
+        };
         Ok(Self {
             ptr,
             len,
@@ -141,6 +199,28 @@ impl<T: Copy> DeviceBuffer<T> {
     pub fn byte_size(&self) -> usize {
         self.len * std::mem::size_of::<T>()
     }
+
+    /// Reinterpret this buffer as `DeviceBuffer<U>` without copying.
+    ///
+    /// The underlying allocation is *moved* into the new buffer — `self` is
+    /// consumed and its `Drop` is suppressed, so the allocation is not freed
+    /// twice. Use this to retag an allocation with a different element type
+    /// (e.g. view an `f32` random-number buffer as raw `u8` bytes for
+    /// `RocmStorage`, which is typed `DeviceBuffer<u8>`).
+    ///
+    /// `new_len` must satisfy `new_len * size_of::<U>() <= len * size_of::<T>()`;
+    /// the caller is responsible for the byte-size accounting.
+    pub fn reinterpret<U: Copy>(self, new_len: usize) -> DeviceBuffer<U> {
+        // ManuallyDrop suppresses DeviceBuffer's Drop impl (which would return
+        // the pointer to the pool), transferring ownership of the allocation
+        // to the returned buffer.
+        let this = std::mem::ManuallyDrop::new(self);
+        DeviceBuffer {
+            ptr: this.ptr,
+            len: new_len,
+            _phantom: PhantomData,
+        }
+    }
 }
 
 /// Specialised methods for byte buffers (`DeviceBuffer<u8>`).
@@ -187,7 +267,13 @@ impl DeviceBuffer<u8> {
 impl<T> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            unsafe { hip_runtime::hipFree(self.ptr) };
+            let bytes = self.len * std::mem::size_of::<T>();
+            if bytes == 0 {
+                unsafe { hip_runtime::hipFree(self.ptr) };
+            } else {
+                pool_give(bytes, self.ptr as usize);
+            }
+            self.ptr = std::ptr::null_mut();
         }
     }
 }

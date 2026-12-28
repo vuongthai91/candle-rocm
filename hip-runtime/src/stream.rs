@@ -2,6 +2,32 @@
 
 use crate::error::{check_hip, Result};
 use hip_sys::hip_runtime;
+use std::sync::Arc;
+
+/// State shared by every clone of a [`HipStream`].
+///
+/// `HipStream` is cheaply cloneable and clones refer to the *same* runtime
+/// stream; it is destroyed only when the last clone is dropped. Destroying
+/// it on every drop (the previous behaviour) left the remaining clones with
+/// a dangling stream handle — the same use-after-free pattern that
+/// [`crate::module::HipModule`] had to be fixed for.
+struct HipStreamShared {
+    stream: hip_runtime::hipStream_t,
+}
+
+// Safety: the stream handle is an opaque runtime object; the HIP API is
+// thread-safe. Matches the previous `unsafe impl Send/Sync for HipStream`.
+unsafe impl Send for HipStreamShared {}
+unsafe impl Sync for HipStreamShared {}
+
+impl Drop for HipStreamShared {
+    fn drop(&mut self) {
+        if !self.stream.is_null() {
+            // Ignore errors in Drop — HIP may already be shut down.
+            let _ = check_hip(unsafe { hip_runtime::hipStreamDestroy(self.stream) });
+        }
+    }
+}
 
 /// An asynchronous GPU stream for pipelined operations.
 ///
@@ -10,9 +36,17 @@ use hip_sys::hip_runtime;
 /// independent workloads that can overlap (e.g., compute + memory transfer).
 ///
 /// Streams are created per-device and automatically set the active device.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HipStream {
-    stream: hip_runtime::hipStream_t,
+    inner: Arc<HipStreamShared>,
+}
+
+impl std::fmt::Debug for HipStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HipStream")
+            .field("stream", &self.inner.stream)
+            .finish()
+    }
 }
 
 unsafe impl Send for HipStream {}
@@ -23,7 +57,9 @@ impl HipStream {
     pub fn new() -> Result<Self> {
         let mut stream = std::ptr::null_mut();
         check_hip(unsafe { hip_runtime::hipStreamCreate(&mut stream) })?;
-        Ok(Self { stream })
+        Ok(Self {
+            inner: Arc::new(HipStreamShared { stream }),
+        })
     }
 
     /// Create a new stream with explicit flags.
@@ -33,7 +69,9 @@ impl HipStream {
     pub fn with_flags(flags: u32) -> Result<Self> {
         let mut stream = std::ptr::null_mut();
         check_hip(unsafe { hip_runtime::hipStreamCreateWithFlags(&mut stream, flags) })?;
-        Ok(Self { stream })
+        Ok(Self {
+            inner: Arc::new(HipStreamShared { stream }),
+        })
     }
 
     /// Create a non-blocking stream (doesn't synchronize with default stream).
@@ -43,19 +81,19 @@ impl HipStream {
 
     /// Returns the raw HIP stream handle.
     pub fn as_raw(&self) -> hip_runtime::hipStream_t {
-        self.stream
+        self.inner.stream
     }
 
     /// Block until all operations in this stream complete.
     pub fn synchronize(&self) -> Result<()> {
-        check_hip(unsafe { hip_runtime::hipStreamSynchronize(self.stream) })
+        check_hip(unsafe { hip_runtime::hipStreamSynchronize(self.inner.stream) })
     }
 
     /// Query if the stream has completed all queued operations.
     /// Returns `Ok(true)` if done, `Ok(false)` if still running.
     /// Never blocks — use `synchronize()` if you need to block.
     pub fn is_done(&self) -> Result<bool> {
-        let code = unsafe { hip_runtime::hipStreamQuery(self.stream) };
+        let code = unsafe { hip_runtime::hipStreamQuery(self.inner.stream) };
         if code == hip_runtime::HIP_SUCCESS {
             Ok(true)
         } else if code == hip_runtime::hipErrorNotReady as i32 {
@@ -72,16 +110,7 @@ impl HipStream {
 
     /// Returns true if this is the null/default stream.
     pub fn is_null(&self) -> bool {
-        self.stream.is_null()
-    }
-}
-
-impl Drop for HipStream {
-    fn drop(&mut self) {
-        if !self.stream.is_null() {
-            // Ignore errors in Drop — HIP may already be shut down.
-            let _ = check_hip(unsafe { hip_runtime::hipStreamDestroy(self.stream) });
-        }
+        self.inner.stream.is_null()
     }
 }
 
@@ -89,7 +118,9 @@ impl Default for HipStream {
     fn default() -> Self {
         // Return a handle to the null stream (no cleanup needed).
         Self {
-            stream: std::ptr::null_mut(),
+            inner: Arc::new(HipStreamShared {
+                stream: std::ptr::null_mut(),
+            }),
         }
     }
 }
