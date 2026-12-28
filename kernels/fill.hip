@@ -1,5 +1,6 @@
 #include "hip_utils.h"
 #include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
 
 // Fill buffer with constant value
 extern "C" __global__ void fill_f32(
@@ -85,5 +86,29 @@ extern "C" __global__ void copy2d_f32(
         size_t row = i / d2;
         size_t col = i % d2;
         dst[dst_offset + row * dst_stride1 + col] = src[src_offset + row * src_stride1 + col];
+    }
+}
+
+// F16 fill (const_set / Tensor::ones on ROCm)
+extern "C" __global__ void fill_f16(
+    __half *out,
+    const size_t numel,
+    const float val
+) {
+    const __half h = __float2half(val);
+    for (size_t i = GS_IDX; i < numel; i += GS_STEP) {
+        out[i] = h;
+    }
+}
+
+// BF16 fill (const_set / Tensor::ones on ROCm)
+extern "C" __global__ void fill_bf16(
+    __hip_bfloat16 *out,
+    const size_t numel,
+    const float val
+) {
+    const __hip_bfloat16 b = __float2bfloat16(val);
+    for (size_t i = GS_IDX; i < numel; i += GS_STEP) {
+        out[i] = b;
     }
 }

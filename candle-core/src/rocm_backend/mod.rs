@@ -329,8 +329,28 @@ impl crate::backend::BackendDevice for RocmDevice {
     }
 
     fn storage_from_cpu_storage_owned(&self, storage: CpuStorage) -> Result<Self::Storage> {
-        let (bytes, dtype) = cpu_storage_to_bytes(storage);
-        let buf = DeviceBuffer::from_slice(&bytes)
+        // Zero-copy upload: reinterpret the typed storage as bytes. The host
+        // is little-endian, so native bytes == the to_le_bytes output the old
+        // path produced; that path serialized every element via
+        // `flat_map(to_le_bytes)` into a fresh Vec<u8>, costing ~0.3s per
+        // 188MB F32 tensor (dataset upload) on top of the extra allocation.
+        let (bytes, dtype): (&[u8], DType) = match storage {
+            CpuStorage::U8(ref v) => (v.as_slice(), DType::U8),
+            CpuStorage::U32(ref v) => (typed_as_u8(v), DType::U32),
+            CpuStorage::I16(ref v) => (typed_as_u8(v), DType::I16),
+            CpuStorage::I32(ref v) => (typed_as_u8(v), DType::I32),
+            CpuStorage::I64(ref v) => (typed_as_u8(v), DType::I64),
+            CpuStorage::BF16(ref v) => (typed_as_u8(v), DType::BF16),
+            CpuStorage::F16(ref v) => (typed_as_u8(v), DType::F16),
+            CpuStorage::F32(ref v) => (typed_as_u8(v), DType::F32),
+            CpuStorage::F64(ref v) => (typed_as_u8(v), DType::F64),
+            CpuStorage::F8E4M3(ref v) => (typed_as_u8(v), DType::F8E4M3),
+            CpuStorage::F6E2M3(ref v) => (v.as_slice(), DType::F6E2M3),
+            CpuStorage::F6E3M2(ref v) => (v.as_slice(), DType::F6E3M2),
+            CpuStorage::F4(ref v) => (v.as_slice(), DType::F4),
+            CpuStorage::F8E8M0(ref v) => (v.as_slice(), DType::F8E8M0),
+        };
+        let buf = DeviceBuffer::from_slice(bytes)
             .map_err(|e| crate::Error::Msg(format!("upload failed: {e}")))?;
         Ok(RocmStorage {
             buf,
@@ -531,6 +551,19 @@ impl RocmDevice {
         stream
             .synchronize()
             .map_err(|e| crate::Error::Msg(format!("stream synchronize failed: {e}")))
+    }
+}
+
+/// Reinterpret a typed CPU slice as raw little-endian bytes without copying.
+///
+/// Only valid on a little-endian host (x86_64), which is the only platform
+/// this backend targets; `to_le_bytes` on LE is the identity.
+fn typed_as_u8<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts(
+            v.as_ptr() as *const u8,
+            v.len() * std::mem::size_of::<T>(),
+        )
     }
 }
 
