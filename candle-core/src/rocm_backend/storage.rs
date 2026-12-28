@@ -573,6 +573,34 @@ fn transposed_rhs_ld(layout: &Layout, k: usize, n: usize) -> Option<usize> {
     Some(k)
 }
 
+/// Symmetric fast path for a *left-hand* operand that is a pure transpose of
+/// a contiguous `[.., k, m]` buffer: dims `[.., m, k]`, strides `[.., 1, m]`,
+/// batch slabs `m * k` elements apart.
+///
+/// This is the weight-gradient shape in matmul backward
+/// (`grad_w = x.t().matmul(&grad)`). Reading the underlying `[k, m]` buffer as
+/// the col-major `[m, k]` matrix (ld = m, transb = true) avoids materialising
+/// an `m * k` temporary via `copy_strided` on every training step.
+fn transposed_lhs_ld(layout: &Layout, m: usize, k: usize) -> Option<usize> {
+    let dims = layout.dims();
+    let strides = layout.stride();
+    let rank = dims.len();
+    if rank < 2 || dims[rank - 2] != m || dims[rank - 1] != k {
+        return None;
+    }
+    if strides[rank - 2] != 1 || strides[rank - 1] != m {
+        return None;
+    }
+    let mut expected = m * k;
+    for i in (0..rank - 2).rev() {
+        if strides[i] != expected {
+            return None;
+        }
+        expected *= dims[i];
+    }
+    Some(m)
+}
+
 /// Build the permuted dims/strides info buffer for reduce kernels.
 /// Reorders dimensions so non-reduced dims come first, then reduced dims.
 /// Returns (info_vec, out_numel, reduce_size).
@@ -1417,11 +1445,44 @@ impl BackendStorage for RocmStorage {
 
         // Allocate im2col buffer and output buffer on GPU
         let im2col_bytes = col_rows * col_cols * elem_size;
-        // GPU atomic crash on RDNA2 with large repeated allocations — cap at 256MB
-        const IM2COL_LIMIT: usize = 128 * 1024 * 1024; // 128MB — RDNA2 atomic crash guard
+        // GPU atomic crash on RDNA2 with large repeated allocations — cap at 128MB.
+        // Rather than round-tripping the whole conv through the CPU when a large
+        // batch (e.g. 10k-image CNN eval) exceeds the cap, stream it through
+        // several bounded-batch GPU chunks and concatenate on the device.
+        const IM2COL_LIMIT: usize = 128 * 1024 * 1024;
         if im2col_bytes > IM2COL_LIMIT {
-            return self.cpu_fallback_binary(kernel, l, kernel_l, |sc, kc, sl, kl| {
-                sc.conv2d(sl, kc, kl, params)
+            let per_batch = (col_rows * h_out * w_out * elem_size).max(1);
+            let chunk_b = (IM2COL_LIMIT / per_batch).max(1).min(b_size);
+            let out_per_batch = c_out * h_out * w_out;
+            let out_buf = self
+                .device
+                .alloc_buf(b_size * out_per_batch * elem_size)?;
+            let in_per_batch = c_in * i_h * i_w;
+            for n in (0..b_size).step_by(chunk_b) {
+                let cb = (b_size - n).min(chunk_b);
+                let chunk_l = Layout::contiguous_with_offset(
+                    (cb, c_in, i_h, i_w),
+                    x_off + n * in_per_batch,
+                );
+                let chunk_params = crate::conv::ParamsConv2D {
+                    b_size: cb,
+                    ..params.clone()
+                };
+                let chunk_out = self.conv2d(&chunk_l, kernel, kernel_l, &chunk_params)?;
+                unsafe {
+                    hip_sys::hip_runtime::hipMemcpy(
+                        (out_buf.as_ptr() as *mut u8).add(n * out_per_batch * elem_size)
+                            as *mut std::ffi::c_void,
+                        chunk_out.buf.as_void_ptr() as *const std::ffi::c_void,
+                        cb * out_per_batch * elem_size,
+                        hip_sys::hip_runtime::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                    );
+                }
+            }
+            return Ok(RocmStorage {
+                buf: out_buf,
+                dtype: self.dtype,
+                device: self.device.clone(),
             });
         }
 
@@ -1446,7 +1507,7 @@ impl BackendStorage for RocmStorage {
         self.device.with_module("conv2d", |module, blas| {
             // Launch im2col kernel
             let func = module.get_function(kernel_name).map_err(|e| err!("{e}"))?;
-            let total = b_size * h_out * w_out;
+            let total = col_rows * col_cols;
             let (grid, block) = launch_cfg(total);
 
             let b_i = b_size as i32;
@@ -1504,26 +1565,106 @@ impl BackendStorage for RocmStorage {
             let stride_c: i64 = (c_out * hw) as i64;
             let batch = b_size;
 
-            match self.dtype {
-                DType::F32 => unsafe {
-                    blas.sgemm_strided_batched_raw(
-                        false, false, m, n, k, 1.0, im2col_ptr, lda, stride_a, weight_ptr, ldb,
-                        stride_b, 0.0, out_ptr, ldc, stride_c, batch,
-                    )
-                    .map_err(|e| err!("sgemm failed: {e}"))?;
-                },
-                DType::F16 => {
-                    let alpha: u16 = 0x3C00; // f16 1.0
-                    let beta: u16 = 0x0000; // f16 0.0
+            // Split-K for the conv weight-gradient shape: M*N tiny (e.g. 5x5
+            // spatial x 32 outputs = 800) while K is huge (C*KH*KW = 36864).
+            // rocBLAS runs that GEMM on a handful of CUs (~1.8ms for the MNIST
+            // conv1 grad_kernel); splitting K into independent strided-batched
+            // GEMMs and summing the partials is ~100x faster.
+            let mn = m * n;
+            let splits = if mn <= 4096 && k >= 4096 {
+                let want = (65536 / mn).max(2);
+                (2..=want.min(512))
+                    .rev()
+                    .find(|&d| k % d == 0 && k / d >= 64)
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            if splits > 1 {
+                let k_chunk = k / splits;
+                let scratch_buf = self.device.alloc_buf(splits * mn * elem_size)?;
+                let scratch_ptr = scratch_buf.as_void_ptr();
+                // A: im2col row-major [col_rows, col_cols] read as col-major
+                // [col_cols, col_rows] (ld = col_cols); chunk s starts at row
+                // s*k_chunk, i.e. s*k_chunk*lda elements.
+                let sstride_a: i64 = (k_chunk * lda) as i64;
+                // B: weight row-major [c_out, col_rows] read as col-major
+                // [col_rows, c_out] (ld = col_rows); chunk s starts at row
+                // s*k_chunk, i.e. s*k_chunk elements.
+                let sstride_b: i64 = k_chunk as i64;
+                let sstride_c: i64 = mn as i64;
+                let reduce_name = match self.dtype {
+                    DType::F32 => "reduce_splitk_f32",
+                    DType::F16 => "reduce_splitk_f16",
+                    _ => unreachable!(),
+                };
+                let reduce_func = module.get_function(reduce_name).map_err(|e| err!("{e}"))?;
+                let (grid, block) = launch_cfg(mn);
+                let splits_i = splits as i32;
+                let mn_i = mn as i32;
+                for b_i in 0..batch {
+                    let a_ptr = unsafe {
+                        (im2col_ptr as *mut u8).add(b_i * hw * elem_size) as *mut std::ffi::c_void
+                    };
+                    let c_ptr = unsafe {
+                        (out_ptr as *mut u8).add(b_i * mn * elem_size) as *mut std::ffi::c_void
+                    };
+                    match self.dtype {
+                        DType::F32 => unsafe {
+                            blas.sgemm_strided_batched_raw(
+                                false, false, m, n, k_chunk, 1.0, a_ptr, lda, sstride_a,
+                                weight_ptr, ldb, sstride_b, 0.0, scratch_ptr, ldc, sstride_c,
+                                splits,
+                            )
+                            .map_err(|e| err!("sgemm split-k failed: {e}"))?;
+                        },
+                        DType::F16 => {
+                            let alpha: u16 = 0x3C00;
+                            let beta: u16 = 0x0000;
+                            unsafe {
+                                blas.hgemm_strided_batched_raw(
+                                    false, false, m, n, k_chunk, alpha, a_ptr, lda, sstride_a,
+                                    weight_ptr, ldb, sstride_b, beta, scratch_ptr, ldc, sstride_c,
+                                    splits,
+                                )
+                                .map_err(|e| err!("hgemm split-k failed: {e}"))?;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
                     unsafe {
-                        blas.hgemm_strided_batched_raw(
-                            false, false, m, n, k, alpha, im2col_ptr, lda, stride_a, weight_ptr,
-                            ldb, stride_b, beta, out_ptr, ldc, stride_c, batch,
-                        )
-                        .map_err(|e| err!("hgemm failed: {e}"))?;
+                        let mut p: Vec<*mut std::ffi::c_void> = vec![
+                            &scratch_ptr as *const _ as *mut _,
+                            &c_ptr as *const _ as *mut _,
+                            &splits_i as *const _ as *mut _,
+                            &mn_i as *const _ as *mut _,
+                        ];
+                        HipModule::launch(reduce_func, (grid, 1, 1), (block, 1, 1), 0, &mut p)
+                            .map_err(|e| err!("reduce_splitk failed: {e}"))?;
                     }
                 }
-                _ => unreachable!(),
+            } else {
+                match self.dtype {
+                    DType::F32 => unsafe {
+                        blas.sgemm_strided_batched_raw(
+                            false, false, m, n, k, 1.0, im2col_ptr, lda, stride_a, weight_ptr,
+                            ldb, stride_b, 0.0, out_ptr, ldc, stride_c, batch,
+                        )
+                        .map_err(|e| err!("sgemm failed: {e}"))?;
+                    },
+                    DType::F16 => {
+                        let alpha: u16 = 0x3C00; // f16 1.0
+                        let beta: u16 = 0x0000; // f16 0.0
+                        unsafe {
+                            blas.hgemm_strided_batched_raw(
+                                false, false, m, n, k, alpha, im2col_ptr, lda, stride_a,
+                                weight_ptr, ldb, stride_b, beta, out_ptr, ldc, stride_c, batch,
+                            )
+                            .map_err(|e| err!("hgemm failed: {e}"))?;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
             }
             Ok(())
         })?;
@@ -2121,6 +2262,70 @@ impl BackendStorage for RocmStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<()> {
+        // GPU scatter-add via atomicAdd (used by nll/gather backward on every
+        // training step); the CPU fallback round-trips 2.4MB over PCIe and
+        // synchronizes the stream, costing ~3ms per step on MNIST.
+        if self.dtype == DType::F32
+            && src.dtype == DType::F32
+            && matches!(ids.dtype, DType::U32 | DType::I64)
+            && layout.is_contiguous()
+            && ids_l.is_contiguous()
+            && src_l.is_contiguous()
+            && dim < layout.dims().len()
+            && dim < ids_l.dims().len()
+            && ids_l.shape().elem_count() == src_l.shape().elem_count()
+        {
+            let ids_dims = ids_l.dims();
+            let dst_dims = layout.dims();
+            let left_size: usize = ids_dims[..dim].iter().product();
+            let src_dim_size = ids_dims[dim];
+            let dst_dim_size = dst_dims[dim];
+            let right_size: usize = dst_dims[dim + 1..].iter().product();
+            let ids_right_size: usize = ids_dims[dim + 1..].iter().product();
+            if left_size == layout.dims()[..dim].iter().product::<usize>()
+                && right_size == ids_right_size
+            {
+                let kernel_name = match ids.dtype {
+                    DType::U32 => "scatter_add_u32_f32",
+                    DType::I64 => "scatter_add_i64_f32",
+                    _ => unreachable!(),
+                };
+                let numel = src_l.shape().elem_count();
+                let ids_ptr = unsafe {
+                    (ids.buf.as_ptr() as *const u8)
+                        .add(ids_l.start_offset() * ids.dtype.size_in_bytes())
+                        as *const std::ffi::c_void
+                };
+                let src_ptr = unsafe {
+                    (src.buf.as_ptr() as *const f32).add(src_l.start_offset())
+                        as *const std::ffi::c_void
+                };
+                let dst_ptr = unsafe {
+                    (self.buf.as_mut_ptr() as *mut u8).add(layout.start_offset() * 4)
+                        as *mut std::ffi::c_void
+                };
+                self.device.with_module("indexing", |module, _| {
+                    let func = module.get_function(kernel_name).map_err(|e| err!("{e}"))?;
+                    let (grid, block) = launch_cfg(numel);
+                    unsafe {
+                        let mut params: Vec<*mut std::ffi::c_void> = vec![
+                            &numel as *const _ as *mut _,
+                            &ids_ptr as *const _ as *mut _,
+                            &src_ptr as *const _ as *mut _,
+                            &dst_ptr as *const _ as *mut _,
+                            &left_size as *const _ as *mut _,
+                            &src_dim_size as *const _ as *mut _,
+                            &dst_dim_size as *const _ as *mut _,
+                            &right_size as *const _ as *mut _,
+                        ];
+                        HipModule::launch(func, (grid, 1, 1), (block, 1, 1), 0, &mut params)
+                            .map_err(|e| err!("{e}"))?;
+                    }
+                    Ok(())
+                })?;
+                return Ok(());
+            }
+        }
         // CPU fallback: download, scatter-add on CPU, upload
         let cpu_self = self.to_cpu()?;
         let cpu_ids = ids.to_cpu()?;
@@ -2912,6 +3117,104 @@ impl RocmStorage {
                         .map_err(|e| err!("sgemm_strided_batched (transposed rhs) failed: {e}"))
                     }
                 })?;
+                return Ok(RocmStorage {
+                    buf: out_buf,
+                    dtype: DType::F32,
+                    device: self.device.clone(),
+                });
+            }
+        }
+
+        // Weight-gradient fast path (matmul backward): lhs is `x.t()` of a
+        // contiguous `[k, m]` buffer, rhs is the contiguous output grad. In
+        // col-major, C'[n, m] = rhs_cm[n, k] × lhs_cm[m, k]^T, so rocBLAS reads
+        // both operands in place with zero copies instead of materialising an
+        // `m * k` temporary on every training step.
+        if rhs_l.is_contiguous() {
+            if let Some(ldb) = transposed_lhs_ld(lhs_l, m, k) {
+                let out_buf = self.device.alloc_buf(b * m * n * 4)?;
+                let lhs_ptr = unsafe {
+                    (self.buf.as_ptr() as *const u8).add(lhs_l.start_offset() * 4)
+                        as *const std::ffi::c_void
+                };
+                let rhs_ptr = unsafe {
+                    (rhs.buf.as_ptr() as *const u8).add(rhs_l.start_offset() * 4)
+                        as *const std::ffi::c_void
+                };
+                let out_ptr = out_buf.as_void_ptr();
+                // Split-K when the reduction dim dwarfs the output: the
+                // MNIST weight-gradient shape is M=n=10, N=m=784, K=60000,
+                // which rocBLAS runs at ~5 GB/s (4.7ms) because only n*m =
+                // 7840 threads are active. Splitting K into independent
+                // strided-batched GEMMs and summing the partials keeps the
+                // same math but uses ~splits* more CUs.
+                let mn = m * n;
+                let splits = if k >= 4096 && mn <= 65536 {
+                    let want = (1048576 / mn).max(2).min(512);
+                    (2..=want)
+                        .rev()
+                        .find(|&d| k % d == 0 && k / d >= 64)
+                        .unwrap_or(1)
+                } else {
+                    1
+                };
+                if splits > 1 {
+                    let k_chunk = k / splits;
+                    let scratch_buf = self.device.alloc_buf(splits * mn * 4)?;
+                    let scratch_ptr = scratch_buf.as_void_ptr();
+                    self.device.with_module("conv2d", |module, blas| {
+                        let func = module
+                            .get_function("reduce_splitk_f32")
+                            .map_err(|e| err!("{e}"))?;
+                        let (grid, block) = launch_cfg(mn);
+                        let splits_i = splits as i32;
+                        let mn_i = mn as i32;
+                        for b_i in 0..b {
+                            let a_ptr = unsafe {
+                                (rhs_ptr as *mut u8).add(b_i * k * n * 4) as *mut std::ffi::c_void
+                            };
+                            let b_ptr = unsafe {
+                                (lhs_ptr as *mut u8).add(b_i * m * k * 4) as *mut std::ffi::c_void
+                            };
+                            let c_ptr = unsafe {
+                                (out_ptr as *mut u8).add(b_i * mn * 4) as *mut std::ffi::c_void
+                            };
+                            unsafe {
+                                blas.sgemm_strided_batched_raw(
+                                    false, true, n, m, k_chunk, 1.0, a_ptr, n,
+                                    (k_chunk * n) as i64, b_ptr, ldb, (k_chunk * ldb) as i64,
+                                    0.0, scratch_ptr, n, mn as i64, splits,
+                                )
+                                .map_err(|e| err!("sgemm split-k (transposed lhs) failed: {e}"))?;
+                                let mut p: Vec<*mut std::ffi::c_void> = vec![
+                                    &scratch_ptr as *const _ as *mut _,
+                                    &c_ptr as *const _ as *mut _,
+                                    &splits_i as *const _ as *mut _,
+                                    &mn_i as *const _ as *mut _,
+                                ];
+                                HipModule::launch(func, (grid, 1, 1), (block, 1, 1), 0, &mut p)
+                                    .map_err(|e| err!("reduce_splitk failed: {e}"))?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    self.device.with_blas(|blas| unsafe {
+                        if b == 1 {
+                            blas.sgemm_raw(
+                                false, true, n, m, k, 1.0, rhs_ptr, n, lhs_ptr, ldb, 0.0, out_ptr,
+                                n,
+                            )
+                            .map_err(|e| err!("sgemm (transposed lhs) failed: {e}"))
+                        } else {
+                            blas.sgemm_strided_batched_raw(
+                                false, true, n, m, k, 1.0, rhs_ptr, n, (k * n) as i64, lhs_ptr,
+                                ldb, (m * k) as i64, 0.0, out_ptr, n, (m * n) as i64, b,
+                            )
+                            .map_err(|e| err!("sgemm_strided_batched (transposed lhs) failed: {e}"))
+                        }
+                    })?;
+                }
                 return Ok(RocmStorage {
                     buf: out_buf,
                     dtype: DType::F32,
