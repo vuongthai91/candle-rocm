@@ -4,8 +4,11 @@
 #include "hip_utils.h"
 #include <hip/hip_fp16.h>
 
-// im2col: (N, C, H, W) -> (N, C*Kh*Kw, H_out*W_out)
-// Each thread: one (n, h_out, w_out) -> harvest C*Kh*Kw input values
+// im2col: (N, C, H, W) -> (N, C*Kh*Kw, H_out*W_out) with batch-major columns.
+// One thread per output element (row, col) so small-spatial-output convs
+// (e.g. conv weight gradients: N*H_out*W_out = 25, C*Kh*Kw = 36864) still
+// saturate the whole GPU instead of running C*Kh*Kw iterations on 25 threads.
+// Consecutive threads write consecutive columns of the same row (coalesced).
 extern "C" __global__ void im2col_f32(
     const float* __restrict__ input,
     float* __restrict__ output,
@@ -14,43 +17,37 @@ extern "C" __global__ void im2col_f32(
     int pad, int stride, int dilation,
     int H_out, int W_out
 ) {
+    const int col_hw = H_out * W_out;
+    const int col_cols = N * col_hw;
+    const int total = C * K_h * K_w * col_cols;
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * H_out * W_out;
     if (tid >= total) return;
 
-    int w_out = tid % W_out;
-    int h_out = (tid / W_out) % H_out;
-    int n = tid / (H_out * W_out);
+    int col = tid % col_cols;
+    int row = tid / col_cols;
 
-    int h_start = h_out * stride - pad;
-    int w_start = w_out * stride - pad;
+    int n = col / col_hw;
+    int hw = col % col_hw;
+    int h_out = hw / W_out;
+    int w_out = hw % W_out;
 
-    const int col_hw = H_out * W_out;
-    // Batch-major columns: batch n owns columns [n*col_hw, (n+1)*col_hw).
-    // (Without the n term every batch item collided on the same columns and
-    // the GEMM read uninitialized memory for n >= 1.)
-    int col_stride = N * col_hw;  // stride in output for each row
+    int kw = row % K_w;
+    int tmp = row / K_w;
+    int kh = tmp % K_h;
+    int c = tmp / K_h;
 
-    for (int c = 0; c < C; c++) {
-        for (int kh = 0; kh < K_h; kh++) {
-            for (int kw = 0; kw < K_w; kw++) {
-                int h_in = h_start + kh * dilation;
-                int w_in = w_start + kw * dilation;
-                int row = c * K_h * K_w + kh * K_w + kw;
-                int col_idx = row * col_stride + n * col_hw + (h_out * W_out + w_out);
+    int h_in = h_out * stride - pad + kh * dilation;
+    int w_in = w_out * stride - pad + kw * dilation;
 
-                float val = 0.0f;
-                if (h_in >= 0 && h_in < H && w_in >= 0 && w_in < W) {
-                    int inp_idx = ((n * C + c) * H + h_in) * W + w_in;
-                    val = input[inp_idx];
-                }
-                output[col_idx] = val;
-            }
-        }
+    float val = 0.0f;
+    if (h_in >= 0 && h_in < H && w_in >= 0 && w_in < W) {
+        int inp_idx = ((n * C + c) * H + h_in) * W + w_in;
+        val = input[inp_idx];
     }
+    output[tid] = val;
 }
 
-// F16 version: same logic, half precision
+// F16 version: same element-per-thread layout, half precision
 extern "C" __global__ void im2col_f16(
     const __half* __restrict__ input,
     __half* __restrict__ output,
@@ -59,37 +56,34 @@ extern "C" __global__ void im2col_f16(
     int pad, int stride, int dilation,
     int H_out, int W_out
 ) {
+    const int col_hw = H_out * W_out;
+    const int col_cols = N * col_hw;
+    const int total = C * K_h * K_w * col_cols;
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * H_out * W_out;
     if (tid >= total) return;
 
-    int w_out = tid % W_out;
-    int h_out = (tid / W_out) % H_out;
-    int n = tid / (H_out * W_out);
+    int col = tid % col_cols;
+    int row = tid / col_cols;
 
-    int h_start = h_out * stride - pad;
-    int w_start = w_out * stride - pad;
+    int n = col / col_hw;
+    int hw = col % col_hw;
+    int h_out = hw / W_out;
+    int w_out = hw % W_out;
 
-    const int col_hw = H_out * W_out;
-    int col_stride = N * col_hw;  // batch-major columns, see im2col_f32
+    int kw = row % K_w;
+    int tmp = row / K_w;
+    int kh = tmp % K_h;
+    int c = tmp / K_h;
 
-    for (int c = 0; c < C; c++) {
-        for (int kh = 0; kh < K_h; kh++) {
-            for (int kw = 0; kw < K_w; kw++) {
-                int h_in = h_start + kh * dilation;
-                int w_in = w_start + kw * dilation;
-                int row = c * K_h * K_w + kh * K_w + kw;
-                int col_idx = row * col_stride + n * col_hw + (h_out * W_out + w_out);
+    int h_in = h_out * stride - pad + kh * dilation;
+    int w_in = w_out * stride - pad + kw * dilation;
 
-                __half val = __float2half(0.0f);
-                if (h_in >= 0 && h_in < H && w_in >= 0 && w_in < W) {
-                    int inp_idx = ((n * C + c) * H + h_in) * W + w_in;
-                    val = input[inp_idx];
-                }
-                output[col_idx] = val;
-            }
-        }
+    __half val = __float2half(0.0f);
+    if (h_in >= 0 && h_in < H && w_in >= 0 && w_in < W) {
+        int inp_idx = ((n * C + c) * H + h_in) * W + w_in;
+        val = input[inp_idx];
     }
+    output[tid] = val;
 }
 
 // bias_add: C_out vector broadcast over (1, C_out, H, W) tensor
@@ -168,5 +162,33 @@ extern "C" __global__ void col2im_f16(
     int KH, int KW, int pad, int stride, int dilation
 ) {
     COL2IM_BODY(__half, float)
+    out[tid] = __float2half(acc);
+}
+// Split-K reduction: out[i] = sum_s scratch[s * mn + i].
+// Used when the conv weight-gradient GEMM has a tiny M*N but a huge K
+// (e.g. [25, 36864] x [36864, 32]): rocBLAS runs that shape on a handful of
+// CUs, so it is split over K into `splits` independent strided-batched GEMMs
+// and the partials are summed here.
+extern "C" __global__ void reduce_splitk_f32(
+    const float* __restrict__ scratch,
+    float* __restrict__ out,
+    int splits, int mn
+) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= mn) return;
+    float acc = 0.f;
+    for (int s = 0; s < splits; s++) acc += scratch[s * mn + tid];
+    out[tid] = acc;
+}
+
+extern "C" __global__ void reduce_splitk_f16(
+    const __half* __restrict__ scratch,
+    __half* __restrict__ out,
+    int splits, int mn
+) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= mn) return;
+    float acc = 0.f;
+    for (int s = 0; s < splits; s++) acc += __half2float(scratch[s * mn + tid]);
     out[tid] = __float2half(acc);
 }
