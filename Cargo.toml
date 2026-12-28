@@ -5,6 +5,7 @@ members = [
     "candle-transformers",
     "hip-sys",
     "hip-runtime",
+    "lora-daily",
 ]
 exclude = [
     "candle-book",

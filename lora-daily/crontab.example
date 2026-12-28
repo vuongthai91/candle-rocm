@@ -1,0 +1,9 @@
+# lora-daily — daily retrain + eval gate (crontab -e entry)
+#
+# Retrain the LoRA adapter at 04:15 every day; the candidate is promoted
+# automatically ONLY if its held-out score strictly improves on the current
+# generation, so a bad data day can never degrade the live model.
+# Logs land in $LORA_DAILY_DIR/cron.log (default ~/.lora-daily/cron.log).
+#
+# Install:  crontab lora-daily/crontab.example   (or append the line below)
+15 4 * * * LORA_DAILY_DIR=/home/dev06/.lora-daily DEVICE=rocm /home/dev06/workspace/candle-rocm-v2/lora-daily/run.sh >> /home/dev06/.lora-daily/cron.log 2>&1
