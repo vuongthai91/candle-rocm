@@ -77,6 +77,7 @@ cuda = [
     "candle-transformers/cuda",
     "dep:cudaforge",
 ]
+rocm = ["candle/rocm"]
 cudnn = ["candle/cudnn", "candle-nn/cudnn", "candle-transformers/cudnn"]
 flash-attn = ["cuda", "candle-transformers/flash-attn", "dep:candle-flash-attn"]
 mkl = [

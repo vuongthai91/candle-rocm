@@ -107,6 +107,17 @@ pub trait CustomOp2 {
         )))
     }
 
+    /// If this op is a normalization-family op carrying an epsilon parameter
+    /// (e.g. RMSNorm), return it.
+    ///
+    /// The ROCm backend dispatches some custom ops to GPU kernels by *name*
+    /// (`custom_op2_gpu`), where the kernel cannot read fields off the op
+    /// struct — the epsilon must be provided explicitly or the op must fall
+    /// back to CPU. Ops that don't carry an epsilon leave this as `None`.
+    fn rocm_eps(&self) -> Option<f32> {
+        None
+    }
+
     fn bwd(
         &self,
         _arg1: &Tensor,

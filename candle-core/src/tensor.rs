@@ -2394,6 +2394,10 @@ impl Tensor {
                     Storage::Cuda(dst_storage)
                 }
                 (Storage::Cpu(storage), Device::Cpu) => Storage::Cpu(storage.clone()),
+                (Storage::Cpu(storage), Device::Rocm(rocm)) => {
+                    use crate::backend::BackendDevice;
+                    Storage::Rocm(rocm.storage_from_cpu_storage(storage)?)
+                }
                 _ => {
                     bail!(
                         "not implemented yet, self.device: {:?}, device: {:?}",

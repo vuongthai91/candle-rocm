@@ -117,6 +117,22 @@ extern "C" __global__ void NAME(                                                
 // F32 kernels
 // ============================================================
 
+// In-place affine map of uniform randoms from [0, 1) to [lo, hi]:
+//   data[i] = lo + data[i] * (hi - lo)
+// Used by the ROCm backend's rand_uniform to rescale Philox output.
+// `n` is size_t to match the launch convention of every other kernel here
+// (and the usize the Rust side passes).
+extern "C" __global__ void map_scalar_f32(
+    float *data,
+    const size_t n,
+    const float lo,
+    const float hi
+) {
+    for (size_t i = GS_IDX; i < n; i += GS_STEP) {
+        data[i] = lo + data[i] * (hi - lo);
+    }
+}
+
 // Identity copy (used for contiguous-ification)
 UNARY_OP_F32(ucopy_f32, x)
 

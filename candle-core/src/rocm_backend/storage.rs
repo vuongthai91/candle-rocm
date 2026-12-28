@@ -1,7 +1,7 @@
 use super::{bytes_to_cpu_storage, launch_cfg, RocmDevice, RocmStorage};
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
-use crate::{CpuStorage, DType, Layout, Result};
+use crate::{CpuStorage, CustomOp2, DType, Layout, Result};
 use hip_runtime::memory::DeviceBuffer;
 use hip_runtime::module::HipModule;
 
@@ -107,20 +107,29 @@ impl RocmStorage {
 
     /// Fast path: dispatch known CustomOp2 ops to GPU kernels.
     /// Returns Ok(Some(result)) if dispatched, Ok(None) to fall back to CPU.
+    ///
+    /// The op itself is taken (not just its name) so ROCm-specific parameters
+    /// can be read from it — e.g. RMSNorm's epsilon via `CustomOp2::rocm_eps`.
     pub(crate) fn custom_op2_gpu(
         &self,
         layout: &Layout,
-        op_name: &str,
+        op: &dyn CustomOp2,
         rhs: &Self,
         rhs_l: &Layout,
     ) -> Result<Option<Self>> {
-        match op_name {
+        match op.name() {
             "rms-norm" => {
                 // RMSNorm: y = x * rsqrt(mean(x²) + eps) * weight
                 // self = input (n_rows, n_cols), rhs = weight (n_cols,)
                 if !layout.is_contiguous() || !rhs_l.is_contiguous() {
                     return Ok(None);
                 }
+                // The eps lives on the op struct, which the kernel can't read:
+                // require it explicitly and fall back to CPU when absent,
+                // rather than silently substituting a wrong default.
+                let Some(eps) = op.rocm_eps() else {
+                    return Ok(None);
+                };
                 let dims = layout.dims();
                 if dims.len() < 2 {
                     return Ok(None);
@@ -129,7 +138,6 @@ impl RocmStorage {
                 let n_rows = layout.shape().elem_count() / n_cols;
                 let block_size: i32 = if n_cols < 1024 { 32 } else { 1024 };
                 let n_cols_i = n_cols as i32;
-                let eps: f32 = 1e-6; // default eps for candle-nn RmsNorm
 
                 // Dispatch to correct kernel based on dtype
                 match (self.dtype, rhs.dtype) {
@@ -375,7 +383,17 @@ impl RocmStorage {
     where
         F: FnOnce(&CpuStorage, &CpuStorage, &Layout, &Layout) -> Result<CpuStorage>,
     {
-        // eprintln!("[CPU-FB] binary lhs={:?} rhs={:?} shape={:?} lhs_cont={} rhs_cont={}", self.dtype, rhs.dtype, lhs_l.shape(), lhs_l.is_contiguous(), rhs_l.is_contiguous());
+        if std::env::var_os("MOLD_ROCM_FB").is_some() {
+            eprintln!(
+                "[CPU-FB] {} lhs={:?} rhs={:?} shape={:?} lhs_cont={} rhs_cont={}",
+                std::env::var("MOLD_ROCM_FB").unwrap_or_default(),
+                self.dtype,
+                rhs.dtype,
+                lhs_l.shape(),
+                lhs_l.is_contiguous(),
+                rhs_l.is_contiguous()
+            );
+        }
         let lhs_cpu = self.to_cpu()?;
         let rhs_cpu = rhs.to_cpu()?;
         // BF16 matmul: the CPU MatMul only supports F16/F32/F64.
@@ -524,6 +542,35 @@ impl RocmStorage {
 
         self.device.storage_from_cpu_storage(&result)
     }
+}
+
+/// The leading dimension of a layout that is a pure transpose of a contiguous
+/// right-hand GEMM operand, `None` otherwise.
+///
+/// A `[.., k, n]` view with strides `[.., 1, k]` is exactly the column-major
+/// `[k, n]` matrix rocBLAS wants for `transa = true`, and its batch slabs are
+/// `n * k` elements apart when the underlying `[.., n, k]` buffer is
+/// contiguous — which is what `sgemm_strided_batched` needs. Detecting that
+/// shape is what lets the GEMM read the weights and the key/value cache
+/// in place instead of transposing a copy of them first.
+fn transposed_rhs_ld(layout: &Layout, k: usize, n: usize) -> Option<usize> {
+    let dims = layout.dims();
+    let strides = layout.stride();
+    let rank = dims.len();
+    if rank < 2 || dims[rank - 2] != k || dims[rank - 1] != n {
+        return None;
+    }
+    if strides[rank - 2] != 1 || strides[rank - 1] != k {
+        return None;
+    }
+    let mut expected = k * n;
+    for i in (0..rank - 2).rev() {
+        if strides[i] != expected {
+            return None;
+        }
+        expected *= dims[i];
+    }
+    Some(k)
 }
 
 /// Build the permuted dims/strides info buffer for reduce kernels.
@@ -1114,8 +1161,9 @@ impl BackendStorage for RocmStorage {
                     &numel as *const _ as *mut _,
                     &num_dims as *const _ as *mut _,
                     &info_ptr as *const _ as *mut _,
-                    f32_ptr as *const _ as *mut _,
-                    bf16_ptr as *mut _,
+                    // Pointers to the argument values, not the values themselves.
+                    &f32_ptr as *const _ as *mut _,
+                    &bf16_ptr as *const _ as *mut _,
                 ];
                 unsafe {
                     HipModule::launch(func, (grid, 1, 1), (block, 1, 1), 0, &mut params)
@@ -2074,39 +2122,47 @@ impl BackendStorage for RocmStorage {
             && lhs_l.is_contiguous()
             && rhs_l.is_contiguous()
         {
-            let cpu_rhs = rhs.to_cpu()?;
-            let token_ids: Vec<u32> = match cpu_rhs {
-                CpuStorage::U32(ids) => ids,
-                CpuStorage::I64(ids) => ids.into_iter().map(|i| i as u32).collect(),
-                _ => unreachable!("cpu_rhs for embedding must be U32 or I64"),
-            };
-            let num_ids = token_ids.len();
-            // Collect rows from lhs BF16 on GPU via index_select helper.
+            // Embedding-lookup special case: lhs is the [vocab, hidden] BF16
+            // table, rhs is a contiguous tensor of integer token ids. Gather
+            // rows entirely on the GPU with the index_select kernels:
+            //   out[left, ids_idx, right] = inp[left, ids[ids_idx], right]
+            // with left_size = 1, src_dim_size = vocab, right_size = hidden,
+            // so out[i] = table[ids[i / hidden] * hidden + i % hidden].
             let elem_size = 2; // BF16
             let vocab_size = lhs_l.dims()[0];
             let hidden = lhs_l.dims()[1];
+            let num_ids = rhs_l.shape().elem_count();
             let out_buf = self.device.alloc_buf(num_ids * hidden * elem_size)?;
+
+            let kernel_name = match rhs.dtype {
+                DType::U32 => "index_select_bf16",
+                DType::I64 => "index_select_i64_bf16",
+                _ => unreachable!("embedding ids must be U32 or I64"),
+            };
             self.device.with_module("indexing", |module, _| {
                 let func = module
-                    .get_function("index_select_bf16_bf16")
-                    .or_else(|_| module.get_function("index_select_bf16_f32"))
+                    .get_function(kernel_name)
                     .map_err(|e| err!("embedding index_select kernel: {e}"))?;
                 let numel = num_ids * hidden;
                 let (grid, block) = launch_cfg(numel);
-                let lhs_ptr = self.buf.as_ptr() as *const u8;
-                let rhs_ptr = rhs.buf.as_ptr() as *const u8;
-                let out_ptr = out_buf.as_mut_ptr();
-                let ids_ptr = rhs_ptr; // already cast below
-                let mut params: Vec<*mut std::ffi::c_void> = vec![
-                    &numel as *const _ as *mut _,
-                    &ids_ptr as *const _ as *mut _,
-                    &lhs_ptr as *const _ as *mut _,
-                    &out_ptr as *const _ as *mut _,
-                    &num_ids as *const _ as *mut _,
-                    &vocab_size as *const _ as *mut _,
-                    &hidden as *const _ as *mut _,
-                ];
+                let lhs_ptr = self.buf.as_ptr() as *const std::ffi::c_void;
+                let ids_ptr = rhs.buf.as_ptr() as *const std::ffi::c_void;
+                let out_ptr = out_buf.as_mut_ptr() as *mut std::ffi::c_void;
+                let left_size: usize = 1;
+                let src_dim_size = vocab_size;
+                let ids_dim_size = num_ids;
+                let right_size = hidden;
                 unsafe {
+                    let mut params: Vec<*mut std::ffi::c_void> = vec![
+                        &numel as *const _ as *mut _,
+                        &ids_ptr as *const _ as *mut _,
+                        &lhs_ptr as *const _ as *mut _,
+                        &out_ptr as *const _ as *mut _,
+                        &left_size as *const _ as *mut _,
+                        &src_dim_size as *const _ as *mut _,
+                        &ids_dim_size as *const _ as *mut _,
+                        &right_size as *const _ as *mut _,
+                    ];
                     HipModule::launch(func, (grid, 1, 1), (block, 1, 1), 0, &mut params)
                         .map_err(|e| err!("embedding kernel: {e}"))
                 }
@@ -2136,6 +2192,13 @@ impl BackendStorage for RocmStorage {
             // gemm(transA, ...) flags.
             if self.dtype == DType::F16 {
                 return self.matmul_non_contiguous_f16(rhs, lhs_l, rhs_l, b, m, n, k);
+            }
+            // F32 has the same shape as the F16 case — every `Linear::forward`
+            // hands the GEMM a `weight.t()` view. Sending it to the CPU
+            // fallback round-trips the whole model over PCIe per layer, so it
+            // stays on the GPU like the F16/BF16 paths.
+            if self.dtype == DType::F32 {
+                return self.matmul_non_contiguous_f32(rhs, lhs_l, rhs_l, b, m, n, k);
             }
             return self.cpu_fallback_binary(rhs, lhs_l, rhs_l, |lc, rc, ll, rl| {
                 lc.matmul(rc, (b, m, n, k), ll, rl)
@@ -2530,13 +2593,16 @@ impl RocmStorage {
         let lhs_cont = self.try_clone(lhs_l)?;
         let rhs_cont = rhs.try_clone(rhs_l)?;
 
-        // Now call the contiguous matmul path
-        let lhs_l_cont =
-            Layout::contiguous_with_offset(lhs_l.shape().clone(), lhs_l.start_offset());
-        let rhs_l_cont =
-            Layout::contiguous_with_offset(rhs_l.shape().clone(), rhs_l.start_offset());
+        // The materialized copies hold the view data at offset 0, so the
+        // contiguous layouts must claim offset 0, and the matmul must run on
+        // `lhs_cont` — NOT on `self`. `self`'s buffer still holds the original
+        // (non-contiguous) view; reading it with a contiguous layout
+        // reinterprets the memory with the wrong shape, which silently
+        // corrupts weight gradients during training.
+        let lhs_l_cont = Layout::contiguous_with_offset(lhs_l.shape().clone(), 0);
+        let rhs_l_cont = Layout::contiguous_with_offset(rhs_l.shape().clone(), 0);
 
-        self.matmul(&rhs_cont, (b, m, n, k), &lhs_l_cont, &rhs_l_cont)
+        lhs_cont.matmul(&rhs_cont, (b, m, n, k), &lhs_l_cont, &rhs_l_cont)
     }
 
     /// Handle F16 matmul with non-contiguous layouts by copying to contiguous GPU buffers.
@@ -2557,12 +2623,178 @@ impl RocmStorage {
         let lhs_cont = self.try_clone(lhs_l)?;
         let rhs_cont = rhs.try_clone(rhs_l)?;
 
-        // Now call the contiguous matmul path
-        let lhs_l_cont =
-            Layout::contiguous_with_offset(lhs_l.shape().clone(), lhs_l.start_offset());
-        let rhs_l_cont =
-            Layout::contiguous_with_offset(rhs_l.shape().clone(), rhs_l.start_offset());
+        // The materialized copies hold the view data at offset 0, so the
+        // contiguous layouts must claim offset 0, and the matmul must run on
+        // `lhs_cont` — NOT on `self`. `self`'s buffer still holds the original
+        // (non-contiguous) view; reading it with a contiguous layout
+        // reinterprets the memory with the wrong shape, which silently
+        // corrupts weight gradients during training.
+        let lhs_l_cont = Layout::contiguous_with_offset(lhs_l.shape().clone(), 0);
+        let rhs_l_cont = Layout::contiguous_with_offset(rhs_l.shape().clone(), 0);
 
-        self.matmul(&rhs_cont, (b, m, n, k), &lhs_l_cont, &rhs_l_cont)
+        lhs_cont.matmul(&rhs_cont, (b, m, n, k), &lhs_l_cont, &rhs_l_cont)
+    }
+
+    /// Handle F32 matmul with non-contiguous layouts by copying to contiguous
+    /// GPU buffers — the F16 path above, for the F32 weights most engines
+    /// (Dia 1.6B) run in. Staying on the GPU avoids the per-layer PCIe
+    /// round-trip of `cpu_fallback_binary`.
+    pub(crate) fn matmul_non_contiguous_f32(
+        &self,
+        rhs: &Self,
+        lhs_l: &Layout,
+        rhs_l: &Layout,
+        b: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Self> {
+        // `Linear::forward` is `xs.matmul(weight.t())`, so the right operand
+        // seen here is almost always a pure transpose of a contiguous
+        // `[n, k]` weight. Read column-major, that buffer already *is* the
+        // `[k, n]` GEMM operand: rocBLAS takes it with `transa = true` and no
+        // copy. Materialising the transpose instead — what the path below
+        // does — re-copies every weight of the model on every call, and for a
+        // one-frame-at-a-time decoder (Dia) that copy dwarfed the arithmetic.
+        //
+        // Attention hits the same shape with a batch: `q.matmul(&k.transpose(2, 3))`
+        // is a strided-batched GEMM whose right operand is a transposed view,
+        // and copying it costs the cached key/value stream every step.
+        if lhs_l.is_contiguous() {
+            if let Some(lda) = transposed_rhs_ld(rhs_l, k, n) {
+                let out_buf = self.device.alloc_buf(b * m * n * 4)?;
+                let lhs_ptr = unsafe {
+                    (self.buf.as_ptr() as *const u8).add(lhs_l.start_offset() * 4)
+                        as *const std::ffi::c_void
+                };
+                let rhs_ptr = unsafe {
+                    (rhs.buf.as_ptr() as *const u8).add(rhs_l.start_offset() * 4)
+                        as *const std::ffi::c_void
+                };
+                let out_ptr = out_buf.as_void_ptr();
+                self.device.with_blas(|blas| unsafe {
+                    if b == 1 {
+                        blas.sgemm_raw(
+                            true, false, n, m, k, 1.0, rhs_ptr, lda, lhs_ptr, k, 0.0, out_ptr, n,
+                        )
+                        .map_err(|e| err!("sgemm (transposed rhs) failed: {e}"))
+                    } else {
+                        blas.sgemm_strided_batched_raw(
+                            true,
+                            false,
+                            n,
+                            m,
+                            k,
+                            1.0,
+                            rhs_ptr,
+                            lda,
+                            (n * k) as i64,
+                            lhs_ptr,
+                            k,
+                            (m * k) as i64,
+                            0.0,
+                            out_ptr,
+                            n,
+                            (m * n) as i64,
+                            b,
+                        )
+                        .map_err(|e| err!("sgemm_strided_batched (transposed rhs) failed: {e}"))
+                    }
+                })?;
+                return Ok(RocmStorage {
+                    buf: out_buf,
+                    dtype: DType::F32,
+                    device: self.device.clone(),
+                });
+            }
+        }
+
+        // Copy both operands to contiguous F32 on GPU
+        let lhs_cont = self.try_clone(lhs_l)?;
+        let rhs_cont = rhs.try_clone(rhs_l)?;
+
+        // The materialized copies hold the view data at offset 0, so the
+        // contiguous layouts must claim offset 0, and the matmul must run on
+        // `lhs_cont` — NOT on `self`. `self`'s buffer still holds the original
+        // (non-contiguous) view; reading it with a contiguous layout
+        // reinterprets the memory with the wrong shape, which silently
+        // corrupts weight gradients during training. (Root cause of the
+        // wrong-axis weight grads found by the CPU-vs-ROCm gradcmp test.)
+        let lhs_l_cont = Layout::contiguous_with_offset(lhs_l.shape().clone(), 0);
+        let rhs_l_cont = Layout::contiguous_with_offset(rhs_l.shape().clone(), 0);
+
+        lhs_cont.matmul(&rhs_cont, (b, m, n, k), &lhs_l_cont, &rhs_l_cont)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::BackendDevice;
+
+    /// Regression test for the BF16 embedding-lookup special case in `matmul`
+    /// (review bug #5): a BF16 `[vocab, hidden]` table matmul'd against
+    /// integer token ids must gather rows on the GPU via the
+    /// `index_select_bf16` / `index_select_i64_bf16` kernels. The previous
+    /// implementation looked up kernels that don't exist
+    /// (`index_select_bf16_bf16` / `index_select_bf16_f32`) and passed the
+    /// wrong number of parameters, so this path always errored.
+    ///
+    /// Skips (without failing) when no ROCm device is present.
+    #[test]
+    fn rocm_bf16_embedding_gather() {
+        let device = match crate::RocmDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipping rocm_bf16_embedding_gather: {e}");
+                return;
+            }
+        };
+
+        // Table [3, 2] BF16 with rows [1, 2], [3, 4], [5, 6].
+        let table_vals: Vec<f32> = vec![1., 2., 3., 4., 5., 6.];
+        let table_f32 = device.storage_from_slice(&table_vals).unwrap();
+        let table_l = Layout::contiguous((3, 2));
+        let table = table_f32.to_dtype(&table_l, DType::BF16).unwrap();
+
+        // Rows [1, 2], [3, 4], [5, 6]; gather ids 2, 0, 1.
+        let expected: Vec<half::bf16> = [2u32, 0, 1]
+            .iter()
+            .flat_map(|&id| {
+                [
+                    half::bf16::from_f32(table_vals[id as usize * 2]),
+                    half::bf16::from_f32(table_vals[id as usize * 2 + 1]),
+                ]
+            })
+            .collect();
+
+        check_embedding_case(&device, &table, &table_l, &vec![2u32, 0, 1], &expected, "u32");
+        check_embedding_case(&device, &table, &table_l, &vec![2i64, 0, 1], &expected, "i64");
+    }
+
+    fn check_embedding_case<T>(
+        device: &crate::RocmDevice,
+        table: &RocmStorage,
+        table_l: &Layout,
+        ids: &Vec<T>,
+        expected: &[half::bf16],
+        tag: &str,
+    ) where
+        T: crate::WithDType + Copy,
+    {
+        let _ = device;
+        let ids_storage = table.device.storage_from_slice(ids).unwrap();
+        let ids_l = Layout::contiguous((ids.len(),));
+        // (b, m, n, k) is unused by the embedding special case; the path
+        // derives everything from the layouts.
+        let out = table
+            .matmul(&ids_storage, (1, 3, 2, 3), table_l, &ids_l)
+            .unwrap_or_else(|e| panic!("matmul embedding ({tag}) failed: {e}"));
+        match out.to_cpu_storage().unwrap() {
+            CpuStorage::BF16(got) => {
+                assert_eq!(got, expected, "wrong gathered rows ({tag})");
+            }
+            other => panic!("expected BF16 output, got {other:?} ({tag})"),
+        }
     }
 }

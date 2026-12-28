@@ -100,11 +100,30 @@ impl ConvNet {
     }
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Default)]
+enum DeviceKind {
+    #[default]
+    Auto,
+    Cpu,
+    Cuda,
+    Rocm,
+}
+
+fn pick_device(kind: DeviceKind) -> Result<candle::Device> {
+    Ok(match kind {
+        DeviceKind::Cpu => candle::Device::Cpu,
+        DeviceKind::Cuda => candle::Device::new_cuda(0)?,
+        DeviceKind::Rocm => candle::Device::new_rocm(0)?,
+        DeviceKind::Auto => candle::Device::cuda_if_available(0)?,
+    })
+}
+
 struct TrainingArgs {
     learning_rate: f64,
     load: Option<String>,
     save: Option<String>,
     epochs: usize,
+    device: candle::Device,
 }
 
 fn training_loop_cnn(
@@ -113,7 +132,7 @@ fn training_loop_cnn(
 ) -> anyhow::Result<()> {
     const BSIZE: usize = 64;
 
-    let dev = candle::Device::cuda_if_available(0)?;
+    let dev = args.device.clone();
 
     let train_labels = m.train_labels;
     let train_images = m.train_images.to_device(&dev)?;
@@ -176,7 +195,7 @@ fn training_loop<M: Model>(
     m: candle_datasets::vision::Dataset,
     args: &TrainingArgs,
 ) -> anyhow::Result<()> {
-    let dev = candle::Device::cuda_if_available(0)?;
+    let dev = args.device.clone();
 
     let train_labels = m.train_labels;
     let train_images = m.train_images.to_device(&dev)?;
@@ -233,6 +252,10 @@ struct Args {
     #[clap(value_enum, default_value_t = WhichModel::Linear)]
     model: WhichModel,
 
+    /// Compute device: auto (cuda if available), cpu, cuda, or rocm (AMD GPU).
+    #[clap(value_enum, default_value_t = DeviceKind::Auto)]
+    device: DeviceKind,
+
     #[arg(long)]
     learning_rate: Option<f64>,
 
@@ -275,6 +298,7 @@ pub fn main() -> anyhow::Result<()> {
         learning_rate: args.learning_rate.unwrap_or(default_learning_rate),
         load: args.load,
         save: args.save,
+        device: pick_device(args.device)?,
     };
     match args.model {
         WhichModel::Linear => training_loop::<LinearModel>(m, &training_args),
