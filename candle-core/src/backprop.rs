@@ -370,8 +370,18 @@ impl Tensor {
                         // we scale the gradient for this case).
                         let node_upsampled = node.upsample_nearest2d(h, w)?;
                         let mask = arg.eq(&node_upsampled)?.to_dtype(arg.dtype())?;
+                        // `avg` is (number of maxima in each window) / (kernel
+                        // area). The gradient must be *split* between the maxima
+                        // of a window — a single max receives the full gradient,
+                        // k tied maxima each receive grad/k — so we divide by the
+                        // count of maxima. The previous `grad * avg` scaled the
+                        // gradient by count_max/area, shrinking it by 1/(kh*kw)
+                        // in the common single-max case (e.g. 1/4 for a 2x2 pool),
+                        // which silently weakened every layer above a max-pool.
                         let avg = mask.avg_pool2d_with_stride(*kernel_size, *stride)?;
-                        let grad_arg = ((grad * avg)?.upsample_nearest2d(h, w)? * mask)?;
+                        let count_max = avg.affine((kernel_size.0 * kernel_size.1) as f64, 0.0)?;
+                        let grad_scaled = grad.div(&count_max)?;
+                        let grad_arg = (grad_scaled.upsample_nearest2d(h, w)? * mask)?;
                         let sum_grad = grads.or_insert(arg)?;
                         *sum_grad = sum_grad.add(&grad_arg)?;
                     }
