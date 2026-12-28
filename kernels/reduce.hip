@@ -571,3 +571,50 @@ extern "C" __global__ void fast_argmin_bf16(
     }
     if (tid == 0) out[out_idx] = shr_idx[0];
 }
+// =====================================================================
+// fast_sum_split_f32: multi-block sum reduction for the out_numel==1-ish
+// case where the single-block fast_sum_f32 serializes the whole reduce dim
+// on one CU (e.g. sum_all on [60000,784] took 97ms on one 256-thread block).
+//
+// grid = out_numel * splits blocks; block (out_idx, split) reduces its chunk
+// of the reduce dim into shared memory and atomicAdds the partial into out.
+// `out` must be zeroed before launch. Same strided-index mapping as
+// fast_sum_f32, so results match up to float addition order.
+// =====================================================================
+extern "C" __global__ void fast_sum_split_f32(
+    const float *inp,
+    float *out,
+    const size_t *info,
+    const size_t out_numel,
+    const size_t reduce_size,
+    const size_t num_dims,
+    const size_t splits
+) {
+    extern __shared__ float shr[];
+    const size_t tid = threadIdx.x;
+    const size_t out_idx = blockIdx.x / splits;
+    const size_t split = blockIdx.x % splits;
+    if (out_idx >= out_numel) return;
+
+    const size_t *dims = info;
+    const size_t *strides = info + num_dims;
+
+    const size_t per = (reduce_size + splits - 1) / splits;
+    const size_t r_begin = split * per;
+    const size_t r_end = r_begin + per < reduce_size ? r_begin + per : reduce_size;
+
+    float sum = 0.0f;
+    for (size_t r = r_begin + tid; r < r_end; r += blockDim.x) {
+        size_t flat = out_idx * reduce_size + r;
+        size_t src_i = get_strided_index(flat, num_dims, dims, strides);
+        sum += inp[src_i];
+    }
+    shr[tid] = sum;
+    __syncthreads();
+
+    for (unsigned s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) shr[tid] += shr[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) atomicAdd(&out[out_idx], shr[0]);
+}

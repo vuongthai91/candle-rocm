@@ -884,6 +884,59 @@ impl BackendStorage for RocmStorage {
         let info_buf =
             DeviceBuffer::from_slice(&info_vec).map_err(|e| err!("info upload failed: {e}"))?;
 
+        // Multi-block sum for huge reductions: fast_sum_f32 runs one block per
+        // output element, so sum_all on a big tensor serializes the entire
+        // reduce dim on a single CU ([60000,784] took 97ms on one 256-thread
+        // block). Split the reduce dim across blocks and atomicAdd the
+        // partials. Gated to big F32 sums only — small reduces (nll's [N,1],
+        // per-batch losses) keep the deterministic single-block path.
+        if op == ReduceOp::Sum
+            && self.dtype == DType::F32
+            && out_numel <= 64
+            && reduce_size >= (1 << 20)
+        {
+            let splits = ((reduce_size + 4095) / 4096).clamp(2, 1024);
+            let out_buf = self.device.alloc_zeros_buf(out_numel * 4)?;
+            self.device.with_module("reduce", |module, _| {
+                let func = module
+                    .get_function("fast_sum_split_f32")
+                    .map_err(|e| err!("{e}"))?;
+                let info_ptr = info_buf.as_ptr();
+                let inp_ptr = unsafe {
+                    (self.buf.as_ptr() as *const f32).add(layout.start_offset()) as *const _
+                };
+                let out_ptr = out_buf.as_mut_ptr() as *mut std::ffi::c_void;
+                let block = 256u32;
+                let grid = (out_numel * splits) as u32;
+                let splits_sz = splits;
+                unsafe {
+                    let mut params: Vec<*mut std::ffi::c_void> = vec![
+                        &inp_ptr as *const _ as *mut _,
+                        &out_ptr as *const _ as *mut _,
+                        &info_ptr as *const _ as *mut _,
+                        &out_numel as *const _ as *mut _,
+                        &reduce_size as *const _ as *mut _,
+                        &num_dims as *const _ as *mut _,
+                        &splits_sz as *const _ as *mut _,
+                    ];
+                    HipModule::launch(
+                        func,
+                        (grid.max(1), 1, 1),
+                        (block, 1, 1),
+                        block * 4,
+                        &mut params,
+                    )
+                    .map_err(|e| err!("{e}"))?;
+                }
+                Ok(())
+            })?;
+            return Ok(RocmStorage {
+                buf: out_buf,
+                dtype: DType::F32,
+                device: self.device.clone(),
+            });
+        }
+
         let block = 256u32;
         let grid = out_numel as u32;
         // argmax/argmin: float[block] + u32[block] in shared mem
@@ -2915,6 +2968,44 @@ impl BackendStorage for RocmStorage {
     }
 
     fn const_set(&mut self, v: crate::scalar::Scalar, layout: &Layout) -> Result<()> {
+        // GPU fill for contiguous float tensors: Tensor::ones / full /
+        // zero_set / one_set used to round-trip the whole buffer through the
+        // CPU (~9ms for 1.2M elems), which dominated any op built on them.
+        let f32_val = match v {
+            crate::scalar::Scalar::F32(x) => Some(x),
+            crate::scalar::Scalar::F16(x) => Some(x.to_f32()),
+            crate::scalar::Scalar::BF16(x) => Some(x.to_f32()),
+            _ => None,
+        };
+        let func_name = match self.dtype {
+            DType::F32 => Some("fill_f32"),
+            DType::F16 => Some("fill_f16"),
+            DType::BF16 => Some("fill_bf16"),
+            _ => None,
+        };
+        if let (Some(val), true, Some(func_name)) = (f32_val, layout.is_contiguous(), func_name) {
+            let numel = layout.shape().elem_count();
+            let elem_size = self.dtype.size_in_bytes();
+            let out_ptr = unsafe {
+                (self.buf.as_mut_ptr() as *mut u8).add(layout.start_offset() * elem_size)
+                    as *mut std::ffi::c_void
+            };
+            self.device.with_module("fill", |module, _| {
+                let func = module.get_function(func_name).map_err(|e| err!("{e}"))?;
+                let (grid, block) = launch_cfg(numel);
+                unsafe {
+                    let mut params: Vec<*mut std::ffi::c_void> = vec![
+                        &out_ptr as *const _ as *mut _,
+                        &numel as *const _ as *mut _,
+                        &val as *const _ as *mut _,
+                    ];
+                    HipModule::launch(func, (grid, 1, 1), (block, 1, 1), 0, &mut params)
+                        .map_err(|e| err!("{e}"))?;
+                }
+                Ok(())
+            })?;
+            return Ok(());
+        }
         // CPU fallback: download full tensor to CpuStorage, mutate there,
         // re-upload. CpuStorage.const_set is defined on the CPU backend enum
         // (not RocmStorage), so there is no recursion risk here.
