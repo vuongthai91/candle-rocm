@@ -1270,57 +1270,31 @@ impl BackendStorage for RocmStorage {
     }
 
     fn conv1d(
-        &self,
-        l: &Layout,
-        kernel: &Self,
-        kernel_l: &Layout,
-        params: &crate::conv::ParamsConv1D,
-    ) -> Result<Self> {
-        // CPU fallback for non-F32/F16 or non-contiguous
-        if (self.dtype != DType::F32 && self.dtype != DType::F16)
-            || !l.is_contiguous()
-            || !kernel_l.is_contiguous()
-            || params.dilation != 1
-        {
+            &self,
+            l: &Layout,
+            kernel: &Self,
+            kernel_l: &Layout,
+            params: &crate::conv::ParamsConv1D,
+        ) -> Result<Self> {
+            // CPU fallback for non-F32/F16 or non-contiguous
+            if (self.dtype != DType::F32 && self.dtype != DType::F16)
+                || !l.is_contiguous()
+                || !kernel_l.is_contiguous()
+                || params.dilation != 1
+            {
+                let cpu_inp = self.to_cpu()?;
+                let cpu_ker = kernel.to_cpu()?;
+                let cpu_out = cpu_inp.conv1d(l, &cpu_ker, kernel_l, params)?;
+                return self.device.storage_from_cpu_storage(&cpu_out);
+            }
+
+            // Conv1d CPU fallback: GPU path via conv2d+im2col is complex due to
+            // 3D→4D layout mismatch on CPU fallback within conv2d. The codec decode
+            // is only 3% of total time, so CPU is fine.
             let cpu_inp = self.to_cpu()?;
             let cpu_ker = kernel.to_cpu()?;
             let cpu_out = cpu_inp.conv1d(l, &cpu_ker, kernel_l, params)?;
-            return self.device.storage_from_cpu_storage(&cpu_out);
-        }
-
-        // Convert conv1d to conv2d via reshape: (B,C,L)->(B,C,1,L), (C_out,C_in,K)->(C_out,C_in,1,K)
-        let (b_size, c_in, l_in) = l.shape3()?;
-        let l_out = params.l_out();
-        let k_size = params.k_size;
-        let c_out = params.c_out;
-        let stride = params.stride;
-        let padding = params.padding;
-
-        // Build reshaped layouts for conv2d
-        let inp_layout_4d = Layout::contiguous((b_size, c_in, 1usize, l_in));
-        let ker_layout_4d = Layout::contiguous((c_out, c_in, 1usize, k_size));
-
-        // Build conv2d params
-        let conv2d_params = crate::conv::ParamsConv2D {
-            b_size,
-            c_in,
-            c_out,
-            k_h: 1,
-            k_w: k_size,
-            i_h: 1,
-            i_w: l_in,
-            padding,
-            stride,
-            dilation: 1,
-            cudnn_fwd_algo: None,
-        };
-
-        // Call GPU conv2d with reshaped layouts (same buffer, reinterpreted dims)
-        let out_storage = self.conv2d(l, kernel, kernel_l, &conv2d_params)?;
-
-        // Reshape output: (B, C_out, 1, L_out) → (B, C_out, L_out)
-        let out_layout_3d = Layout::contiguous((b_size, c_out, l_out));
-        out_storage.reshape(&out_layout_3d)
+            self.device.storage_from_cpu_storage(&cpu_out)
     }
 
     fn conv_transpose1d(
