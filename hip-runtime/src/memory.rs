@@ -137,6 +137,24 @@ impl<T: Copy> DeviceBuffer<T> {
     pub fn byte_size(&self) -> usize {
         self.len * std::mem::size_of::<T>()
     }
+
+    /// Reinterpret this buffer as `DeviceBuffer<U>` without copying.
+    ///
+    /// The underlying allocation is *moved* into the new buffer — `self` is
+    /// consumed and its `Drop` is suppressed so the allocation is not freed
+    /// twice. Used by the ROCm RNG paths to retag an `f32` random buffer as
+    /// raw `u8` bytes for `RocmStorage`.
+    ///
+    /// `new_len` must satisfy `new_len * size_of::<U>() <= len * size_of::<T>()`;
+    /// the caller is responsible for the byte-size accounting.
+    pub fn reinterpret<U: Copy>(self, new_len: usize) -> DeviceBuffer<U> {
+        let this = std::mem::ManuallyDrop::new(self);
+        DeviceBuffer {
+            ptr: this.ptr,
+            len: new_len,
+            _phantom: PhantomData,
+        }
+    }
 }
 
 /// Specialised methods for byte buffers (`DeviceBuffer<u8>`).

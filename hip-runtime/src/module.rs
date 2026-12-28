@@ -6,11 +6,42 @@ use hip_sys::hip_runtime;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// State shared by every clone of a [`HipModule`].
+///
+/// `HipModule` handles are cheaply cloneable (e.g. `HipRng` clones itself on
+/// every RNG call) and all clones refer to the *same* runtime module. The
+/// module is therefore only unloaded when the last clone is dropped.
+///
+/// Unloading on every drop (the previous behaviour) tore the module out from
+/// under the remaining clones: dropping one `HipRng` clone called
+/// `hipModuleUnload` on the shared handle, leaving the original with a
+/// dangling module and the next `hipModuleGetFunction` failing with
+/// `hipErrorNotFound` (500) — a use-after-free on the HIP module object.
+struct HipModuleShared {
+    module: hip_runtime::hipModule_t,
+    functions: Mutex<HashMap<String, hip_runtime::hipFunction_t>>,
+}
+
+// Safety: the module/function handles are opaque runtime objects; the HIP
+// API is thread-safe and all cache mutations go through the Mutex. This
+// matches the previous `unsafe impl Send/Sync for HipModule`.
+unsafe impl Send for HipModuleShared {}
+unsafe impl Sync for HipModuleShared {}
+
+impl Drop for HipModuleShared {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            // Ignore errors — the runtime may already be shutting down.
+            let _ = unsafe { hip_runtime::hipModuleUnload(self.module) };
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct HipModule {
-    module: hip_runtime::hipModule_t,
-    functions: HashMap<String, hip_runtime::hipFunction_t>,
+    inner: Arc<HipModuleShared>,
 }
 
 impl HipModule {
@@ -20,22 +51,30 @@ impl HipModule {
         let mut module = std::ptr::null_mut();
         check_hip(unsafe { hip_runtime::hipModuleLoad(&mut module, c_path.as_ptr()) })?;
         Ok(Self {
-            module,
-            functions: HashMap::new(),
+            inner: Arc::new(HipModuleShared {
+                module,
+                functions: Mutex::new(HashMap::new()),
+            }),
         })
     }
 
     /// Get a kernel function by name. Caches the lookup.
-    pub fn get_function(&mut self, name: &str) -> Result<hip_runtime::hipFunction_t> {
-        if let Some(&func) = self.functions.get(name) {
+    ///
+    /// The cache is shared by all clones of the module.
+    pub fn get_function(&self, name: &str) -> Result<hip_runtime::hipFunction_t> {
+        if let Some(&func) = self.inner.functions.lock().unwrap().get(name) {
             return Ok(func);
         }
         let c_name = CString::new(name).unwrap();
         let mut func = std::ptr::null_mut();
         check_hip(unsafe {
-            hip_runtime::hipModuleGetFunction(&mut func, self.module, c_name.as_ptr())
+            hip_runtime::hipModuleGetFunction(&mut func, self.inner.module, c_name.as_ptr())
         })?;
-        self.functions.insert(name.to_string(), func);
+        self.inner
+            .functions
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), func);
         Ok(func)
     }
 
@@ -81,12 +120,6 @@ impl HipModule {
 
 unsafe impl Send for HipModule {}
 unsafe impl Sync for HipModule {}
-
-impl Drop for HipModule {
-    fn drop(&mut self) {
-        unsafe { hip_runtime::hipModuleUnload(self.module) };
-    }
-}
 
 /// Compile a .hip source file to .hsaco using hipcc.
 pub fn compile_kernel(src: &Path, out: &Path, arch: &str) -> Result<()> {
