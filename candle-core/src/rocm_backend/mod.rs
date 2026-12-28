@@ -347,7 +347,7 @@ impl crate::backend::BackendDevice for RocmDevice {
         let n = shape.elem_count();
         let mut lo_f = lo as f32;
         let mut hi_f = hi as f32;
-        let mut n_u = n as u32;
+        let mut n_us = n;
 
         // Lazy-init RNG
         let kernel_dir = {
@@ -376,9 +376,12 @@ impl crate::backend::BackendDevice for RocmDevice {
         // Scale to [lo, hi] if needed
         if (lo_f != 0.0) || (hi_f != 1.0) {
             let ptr = buf.as_mut_ptr() as *mut f32;
+            // Each entry must point AT the argument value: for the pointer
+            // argument that is &ptr (address of this local), not the device
+            // pointer itself — the runtime dereferences params[i] on the host.
             let mut ptrs: Vec<*mut std::ffi::c_void> = vec![
-                ptr as *mut _,
-                &mut n_u as *mut _ as *mut _,
+                &ptr as *const _ as *mut _,
+                &mut n_us as *mut _ as *mut _,
                 &mut lo_f as *mut _ as *mut _,
                 &mut hi_f as *mut _ as *mut _,
             ];
@@ -393,15 +396,9 @@ impl crate::backend::BackendDevice for RocmDevice {
         }
 
         let storage = {
-            // Reinterpret f32 bytes as u8 (same underlying allocation, new dtype tag).
-            let bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    &buf as *const DeviceBuffer<f32> as *const u8,
-                    std::mem::size_of::<f32>() * n,
-                )
-            };
-            let buf_u8 = DeviceBuffer::from_slice(bytes)
-                .map_err(|e| crate::Error::Msg(format!("alloc: {e}")))?;
+            // Retag the f32 allocation as u8 bytes (same underlying
+            // allocation, new dtype tag) — zero-copy, no host round-trip.
+            let buf_u8 = buf.reinterpret::<u8>(n * std::mem::size_of::<f32>());
             RocmStorage {
                 buf: buf_u8,
                 dtype,
@@ -444,15 +441,9 @@ impl crate::backend::BackendDevice for RocmDevice {
             .map_err(|e| crate::Error::Msg(format!("normal_f32: {e}")))?;
 
         let storage = {
-            // Reinterpret f32 bytes as u8 (same underlying allocation, new dtype tag).
-            let bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    &buf as *const DeviceBuffer<f32> as *const u8,
-                    std::mem::size_of::<f32>() * n,
-                )
-            };
-            let buf_u8 = DeviceBuffer::from_slice(bytes)
-                .map_err(|e| crate::Error::Msg(format!("alloc: {e}")))?;
+            // Retag the f32 allocation as u8 bytes (same underlying
+            // allocation, new dtype tag) — zero-copy, no host round-trip.
+            let buf_u8 = buf.reinterpret::<u8>(n * std::mem::size_of::<f32>());
             RocmStorage {
                 buf: buf_u8,
                 dtype,

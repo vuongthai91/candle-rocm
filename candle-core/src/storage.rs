@@ -314,8 +314,10 @@ impl Storage {
                 Ok((Self::Metal(s), shape))
             }
             (Self::Rocm(s1), Self::Rocm(s2)) => {
-                // Fast path: dispatch known ops to GPU kernels.
-                if let Some(result) = s1.custom_op2_gpu(l1, c.name(), s2, l2)? {
+                // Fast path: dispatch known ops to GPU kernels. The op itself
+                // is passed (not just its name) so ROCm-specific parameters
+                // such as RMSNorm's eps can be read via `rocm_eps`.
+                if let Some(result) = s1.custom_op2_gpu(l1, c, s2, l2)? {
                     return Ok((Self::Rocm(result), l1.shape().clone()));
                 }
                 // Fallback: CPU

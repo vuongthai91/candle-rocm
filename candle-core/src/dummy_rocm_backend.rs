@@ -24,7 +24,7 @@ impl RocmStorage {
     pub(crate) fn custom_op2_gpu(
         &self,
         _: &Layout,
-        _: &str,
+        _: &dyn crate::CustomOp2,
         _: &Self,
         _: &Layout,
     ) -> Result<Option<Self>> {

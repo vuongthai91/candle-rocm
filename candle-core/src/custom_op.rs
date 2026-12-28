@@ -39,9 +39,10 @@ pub trait CustomOp1 {
         _storage: &crate::RocmStorage,
         _layout: &Layout,
     ) -> Result<(crate::RocmStorage, Shape)> {
-        Err(crate::Error::Msg(
-            format!("no rocm implementation for {}", self.name()),
-        ))
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
     }
 
     /// This function takes as argument the argument `arg` used in the forward pass, the result
@@ -91,6 +92,30 @@ pub trait CustomOp2 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
+    }
+
+    /// If this op is a normalization-family op carrying an epsilon parameter
+    /// (e.g. RMSNorm), return it.
+    ///
+    /// The ROCm backend dispatches some custom ops to GPU kernels by *name*
+    /// (`custom_op2_gpu`), where the kernel cannot read fields off the op
+    /// struct — the epsilon must be provided explicitly or the op must fall
+    /// back to CPU. Ops that don't carry an epsilon leave this as `None`.
+    fn rocm_eps(&self) -> Option<f32> {
+        None
     }
 
     fn bwd(
@@ -149,6 +174,19 @@ pub trait CustomOp3 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
     }
 
     fn bwd(
@@ -282,6 +320,19 @@ pub trait InplaceOp1 {
             format!("no metal implementation for {}", self.name()).into(),
         ))
     }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
+    }
 }
 
 pub trait InplaceOp2 {
@@ -312,6 +363,19 @@ pub trait InplaceOp2 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
     }
 }
 
@@ -360,6 +424,19 @@ pub trait InplaceOp3 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
     }
 }
 
@@ -451,6 +528,7 @@ impl InplaceOp1 for UgIOp1 {
         let device = sto.device();
         let encoder = device.command_encoder()?;
         encoder.set_compute_pipeline_state(&self.func);
+        candle_metal_kernels::debug_group!(encoder, "{}", self.name);
         let (g, b) = if elem_count.is_multiple_of(32) {
             (elem_count / 32, 32)
         } else {
@@ -462,12 +540,23 @@ impl InplaceOp1 for UgIOp1 {
             depth: 1,
         };
         let group_dims = candle_metal_kernels::utils::get_block_dims(b, 1, 1);
-        candle_metal_kernels::utils::set_param(&encoder, 0, (sto.buffer(), 0usize));
-
-        encoder.use_resource(sto.buffer(), objc2_metal::MTLResourceUsage::Write);
+        encoder.set_output_buffer(0, Some(sto.buffer()), 0);
         encoder.dispatch_threads(grid_dims, group_dims);
 
         Ok(())
+    }
+
+    /// The forward pass, as run on a ROCm (AMD GPU) device.
+    /// Default: error (no ROCm implementation).
+    fn rocm_fwd(
+        &self,
+        _storage: &crate::RocmStorage,
+        _layout: &Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        Err(crate::Error::Msg(format!(
+            "no rocm implementation for {}",
+            self.name()
+        )))
     }
 
     #[cfg(feature = "cuda")]
