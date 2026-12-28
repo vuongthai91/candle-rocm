@@ -2587,6 +2587,18 @@ impl Tensor {
             let mut strides = self.stride().to_vec();
             dims.remove(dim);
             strides.remove(dim);
+            // Bug fix (mold TTS codec, RDNA2): after removing a size-1 axis,
+            // axis 0's stride is still the original `dim1_total * dim2_total * ...`
+            // instead of the post-removal total. Recompute strides so the
+            // resulting layout is contiguous: stride[i] = product of dims[i+1..].
+            if dim > 0 && !dims.is_empty() {
+                let last_stride = *strides.last().unwrap();
+                let mut new_stride = last_stride;
+                for i in (0..dims.len()).rev() {
+                    strides[i] = new_stride;
+                    new_stride *= dims[i];
+                }
+            }
             let tensor_ = Tensor_ {
                 id: TensorId::new(),
                 storage: self.storage.clone(),

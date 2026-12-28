@@ -1649,8 +1649,8 @@ impl BackendStorage for RocmStorage {
             match x.dtype {
                 DType::F32 => unsafe {
                     blas.sgemm_strided_batched_raw(
-                        false, true, m, n, k, 1.0, w_ptr, lda, stride_a, x_ptr, ldb, stride_b,
-                        0.0, t_ptr, ldc, stride_c, batch,
+                        false, true, m, n, k, 1.0, w_ptr, lda, stride_a, x_ptr, ldb, stride_b, 0.0,
+                        t_ptr, ldc, stride_c, batch,
                     )
                     .map_err(|e| err!("sgemm_strided_batched (conv_transpose2d) failed: {e}"))?;
                 },
@@ -1662,16 +1662,16 @@ impl BackendStorage for RocmStorage {
                             false, true, m, n, k, alpha, w_ptr, lda, stride_a, x_ptr, ldb,
                             stride_b, beta, t_ptr, ldc, stride_c, batch,
                         )
-                        .map_err(|e| err!("hgemm_strided_batched (conv_transpose2d) failed: {e}"))?;
+                        .map_err(|e| {
+                            err!("hgemm_strided_batched (conv_transpose2d) failed: {e}")
+                        })?;
                     }
                 }
                 _ => unreachable!(),
             }
 
             // col2im scatter
-            let func = module
-                .get_function(col2im_name)
-                .map_err(|e| err!("{e}"))?;
+            let func = module.get_function(col2im_name).map_err(|e| err!("{e}"))?;
             let total = b * c_out * o_h * o_w;
             let (grid, block) = launch_cfg(total);
             let n_i = b as i32;
@@ -2979,8 +2979,22 @@ mod tests {
             })
             .collect();
 
-        check_embedding_case(&device, &table, &table_l, &vec![2u32, 0, 1], &expected, "u32");
-        check_embedding_case(&device, &table, &table_l, &vec![2i64, 0, 1], &expected, "i64");
+        check_embedding_case(
+            &device,
+            &table,
+            &table_l,
+            &vec![2u32, 0, 1],
+            &expected,
+            "u32",
+        );
+        check_embedding_case(
+            &device,
+            &table,
+            &table_l,
+            &vec![2i64, 0, 1],
+            &expected,
+            "i64",
+        );
     }
 
     fn check_embedding_case<T>(
