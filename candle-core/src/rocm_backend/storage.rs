@@ -1362,11 +1362,39 @@ impl BackendStorage for RocmStorage {
                 });
             }
         }
-        if self.dtype != kernel.dtype || !l.is_contiguous() || !kernel_l.is_contiguous() {
+        if self.dtype != kernel.dtype {
             return self.cpu_fallback_binary(kernel, l, kernel_l, |sc, kc, sl, kl| {
                 sc.conv2d(sl, kc, kl, params)
             });
         }
+        // Materialize non-contiguous views on the GPU instead of round-
+        // tripping through the CPU. Conv backward hits this path on every
+        // step: grad_kernel = arg.transpose(0,1).conv2d(&grad.transpose(0,1))
+        // feeds transposed (NCHW<->CNHW) views straight into conv2d.
+        let x_owned;
+        let x: &Self = if l.is_contiguous() {
+            self
+        } else {
+            x_owned = self.try_clone(l)?;
+            &x_owned
+        };
+        let k_owned;
+        let k: &Self = if kernel_l.is_contiguous() {
+            kernel
+        } else {
+            k_owned = kernel.try_clone(kernel_l)?;
+            &k_owned
+        };
+        let x_off = if l.is_contiguous() {
+            l.start_offset()
+        } else {
+            0
+        };
+        let k_off = if kernel_l.is_contiguous() {
+            kernel_l.start_offset()
+        } else {
+            0
+        };
 
         let elem_size = self.dtype.size_in_bytes();
         let c_in = params.c_in;
@@ -1378,7 +1406,9 @@ impl BackendStorage for RocmStorage {
         let b_size = params.b_size;
         let padding = params.padding;
         let stride = params.stride;
-        let dilation = 1usize;
+        // Must match the dilation used by params.out_h()/out_w() — passing a
+        // hardcoded 1 here silently mis-shapes dilated convolutions.
+        let dilation = params.dilation;
 
         let h_out = params.out_h();
         let w_out = params.out_w();
@@ -1399,13 +1429,11 @@ impl BackendStorage for RocmStorage {
         let out_buf = self.device.alloc_buf(c_out * col_cols * elem_size)?;
 
         let input_ptr = unsafe {
-            (self.buf.as_ptr() as *const u8).add(l.start_offset() * elem_size)
-                as *const std::ffi::c_void
+            (x.buf.as_ptr() as *const u8).add(x_off * elem_size) as *const std::ffi::c_void
         };
         let im2col_ptr = im2col_buf.as_void_ptr();
         let weight_ptr = unsafe {
-            (kernel.buf.as_ptr() as *const u8).add(kernel_l.start_offset() * elem_size)
-                as *const std::ffi::c_void
+            (k.buf.as_ptr() as *const u8).add(k_off * elem_size) as *const std::ffi::c_void
         };
         let out_ptr = out_buf.as_void_ptr();
 
@@ -1453,17 +1481,34 @@ impl BackendStorage for RocmStorage {
                     .map_err(|e| err!("im2col failed: {e}"))?;
             }
 
-            // GEMM: weight(C_out, col_rows) × im2col(col_rows, col_cols) = out(C_out, col_cols)
-            // Row-major: C[m,n] = A[m,k] * B[k,n]
-            // Col-major: gemm(N,N, n,m,k, 1.0, B,n, A,k, 0.0, C,n)
-            let m = c_out;
+            // GEMM per batch item: out_n [c_out, hw] (the NCHW slice n) =
+            // weight [c_out, col_rows] × im2col_n [col_rows, hw].
+            //
+            // Col-major form per n: C'_n [hw, c_out] (ldc=hw) =
+            //   A'_n [hw, col_rows]  (im2col batch-n slice as col-major,
+            //                         lda = col_cols, batch stride hw)
+            //   ×    B'  [col_rows, c_out] (weight, ldb = col_rows, shared,
+            //                         batch stride 0)
+            // Output batch stride c_out*hw → contiguous NCHW [b, c_out, h, w].
+            // A single flat GEMM cannot produce this layout for b > 1 (it
+            // writes [c_out, b*hw]), so the strided-batched form is required.
+            let hw = h_out * w_out;
+            let m = hw;
+            let n = c_out;
             let k = col_rows;
-            let n = col_cols;
+            let lda = col_cols;
+            let ldb = col_rows;
+            let ldc = hw;
+            let stride_a: i64 = hw as i64;
+            let stride_b: i64 = 0;
+            let stride_c: i64 = (c_out * hw) as i64;
+            let batch = b_size;
 
             match self.dtype {
                 DType::F32 => unsafe {
-                    blas.sgemm_raw(
-                        false, false, n, m, k, 1.0, im2col_ptr, n, weight_ptr, k, 0.0, out_ptr, n,
+                    blas.sgemm_strided_batched_raw(
+                        false, false, m, n, k, 1.0, im2col_ptr, lda, stride_a, weight_ptr, ldb,
+                        stride_b, 0.0, out_ptr, ldc, stride_c, batch,
                     )
                     .map_err(|e| err!("sgemm failed: {e}"))?;
                 },
@@ -1471,9 +1516,9 @@ impl BackendStorage for RocmStorage {
                     let alpha: u16 = 0x3C00; // f16 1.0
                     let beta: u16 = 0x0000; // f16 0.0
                     unsafe {
-                        blas.hgemm_raw(
-                            false, false, n, m, k, alpha, im2col_ptr, n, weight_ptr, k, beta,
-                            out_ptr, n,
+                        blas.hgemm_strided_batched_raw(
+                            false, false, m, n, k, alpha, im2col_ptr, lda, stride_a, weight_ptr,
+                            ldb, stride_b, beta, out_ptr, ldc, stride_c, batch,
                         )
                         .map_err(|e| err!("hgemm failed: {e}"))?;
                     }
@@ -1497,10 +1542,176 @@ impl BackendStorage for RocmStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConvTranspose2D,
     ) -> Result<Self> {
-        let cpu_inp = self.to_cpu()?;
-        let cpu_ker = kernel.to_cpu()?;
-        let cpu_out = cpu_inp.conv_transpose2d(l, &cpu_ker, kernel_l, params)?;
-        self.device.storage_from_cpu_storage(&cpu_out)
+        // GPU conv_transpose2d = strided-batched GEMM + col2im scatter.
+        //
+        // Per batch item n the result is T_n [IH*IW, C_out*KH*KW] (row-major)
+        // = X_nᵀ @ W2, where X_n is the contiguous [C_in, IH*IW] NCHW slice
+        // and W2 is the weight buffer viewed as [C_in, C_out*KH*KW]. In
+        // col-major terms that is one gemm per n:
+        //   C' [M2, R] = A' [M2, C_in] (transa=N, strideA=0 — weights shared)
+        //                × B'ᵀ (transb=T, B = X slice as col-major [R, C_in])
+        // then col2im scatters T into the [N, C_out, OH, OW] output, summing
+        // the kernel taps that land on each position. Positions nothing
+        // scatters into (e.g. output_padding rows) stay zero.
+        //
+        // This used to round-trip through the CPU on every call, which made
+        // conv2d backward (grad_arg = conv_transpose2d) the dominant cost of
+        // CNN training.
+        match self.dtype {
+            DType::F32 | DType::F16 => {}
+            _ => {
+                return self.cpu_fallback_binary(kernel, l, kernel_l, |sc, kc, sl, kl| {
+                    sc.conv_transpose2d(sl, kc, kl, params)
+                });
+            }
+        }
+        if self.dtype != kernel.dtype {
+            return self.cpu_fallback_binary(kernel, l, kernel_l, |sc, kc, sl, kl| {
+                sc.conv_transpose2d(sl, kc, kl, params)
+            });
+        }
+
+        // Materialize non-contiguous views on the GPU (same pattern as conv2d).
+        let x_owned;
+        let x: &Self = if l.is_contiguous() {
+            self
+        } else {
+            x_owned = self.try_clone(l)?;
+            &x_owned
+        };
+        let k_owned;
+        let k: &Self = if kernel_l.is_contiguous() {
+            kernel
+        } else {
+            k_owned = kernel.try_clone(kernel_l)?;
+            &k_owned
+        };
+        let x_off = if l.is_contiguous() {
+            l.start_offset()
+        } else {
+            0
+        };
+        let k_off = if kernel_l.is_contiguous() {
+            kernel_l.start_offset()
+        } else {
+            0
+        };
+
+        let elem_size = x.dtype.size_in_bytes();
+        let b = params.b_size;
+        let c_in = params.c_in;
+        let c_out = params.c_out;
+        let i_h = params.i_h;
+        let i_w = params.i_w;
+        let k_h = params.k_h;
+        let k_w = params.k_w;
+        let pad = params.padding;
+        let stride = params.stride;
+        let dilation = params.dilation;
+        let o_h = params.out_h();
+        let o_w = params.out_w();
+
+        let r = i_h * i_w; // GEMM rows per batch item
+        let m2 = c_out * k_h * k_w; // GEMM cols
+
+        let t_buf = self.device.alloc_buf(b * r * m2 * elem_size)?;
+        let out_buf = self.device.alloc_buf(b * c_out * o_h * o_w * elem_size)?;
+
+        let x_ptr = unsafe {
+            (x.buf.as_ptr() as *const u8).add(x_off * elem_size) as *const std::ffi::c_void
+        };
+        let w_ptr = unsafe {
+            (k.buf.as_ptr() as *const u8).add(k_off * elem_size) as *const std::ffi::c_void
+        };
+        let t_ptr = t_buf.as_void_ptr();
+        let out_ptr = out_buf.as_void_ptr();
+
+        let col2im_name = match x.dtype {
+            DType::F32 => "col2im_f32",
+            DType::F16 => "col2im_f16",
+            _ => unreachable!(),
+        };
+
+        self.device.with_module("conv2d", |module, blas| {
+            // col-major: C'[M2, R] = A'[M2, C_in] (transa=N) × B'ᵀ (transb=T,
+            // B' = X batch slice as col-major [R, C_in], ldb=R)
+            let m = m2;
+            let n = r;
+            let k = c_in;
+            let lda = m2;
+            let ldb = r;
+            let ldc = m2;
+            let stride_a: i64 = 0; // weights shared across batches
+            let stride_b: i64 = (c_in * r) as i64;
+            let stride_c: i64 = (r * m2) as i64;
+            let batch = b;
+
+            match x.dtype {
+                DType::F32 => unsafe {
+                    blas.sgemm_strided_batched_raw(
+                        false, true, m, n, k, 1.0, w_ptr, lda, stride_a, x_ptr, ldb, stride_b,
+                        0.0, t_ptr, ldc, stride_c, batch,
+                    )
+                    .map_err(|e| err!("sgemm_strided_batched (conv_transpose2d) failed: {e}"))?;
+                },
+                DType::F16 => {
+                    let alpha: u16 = 0x3C00; // f16 1.0
+                    let beta: u16 = 0x0000; // f16 0.0
+                    unsafe {
+                        blas.hgemm_strided_batched_raw(
+                            false, true, m, n, k, alpha, w_ptr, lda, stride_a, x_ptr, ldb,
+                            stride_b, beta, t_ptr, ldc, stride_c, batch,
+                        )
+                        .map_err(|e| err!("hgemm_strided_batched (conv_transpose2d) failed: {e}"))?;
+                    }
+                }
+                _ => unreachable!(),
+            }
+
+            // col2im scatter
+            let func = module
+                .get_function(col2im_name)
+                .map_err(|e| err!("{e}"))?;
+            let total = b * c_out * o_h * o_w;
+            let (grid, block) = launch_cfg(total);
+            let n_i = b as i32;
+            let co_i = c_out as i32;
+            let ih_i = i_h as i32;
+            let iw_i = i_w as i32;
+            let oh_i = o_h as i32;
+            let ow_i = o_w as i32;
+            let kh_i = k_h as i32;
+            let kw_i = k_w as i32;
+            let pad_i = pad as i32;
+            let str_i = stride as i32;
+            let dil_i = dilation as i32;
+            unsafe {
+                let mut p: Vec<*mut std::ffi::c_void> = vec![
+                    &t_ptr as *const _ as *mut _,
+                    &out_ptr as *const _ as *mut _,
+                    &n_i as *const _ as *mut _,
+                    &co_i as *const _ as *mut _,
+                    &ih_i as *const _ as *mut _,
+                    &iw_i as *const _ as *mut _,
+                    &oh_i as *const _ as *mut _,
+                    &ow_i as *const _ as *mut _,
+                    &kh_i as *const _ as *mut _,
+                    &kw_i as *const _ as *mut _,
+                    &pad_i as *const _ as *mut _,
+                    &str_i as *const _ as *mut _,
+                    &dil_i as *const _ as *mut _,
+                ];
+                HipModule::launch(func, (grid, 1, 1), (block, 1, 1), 0, &mut p)
+                    .map_err(|e| err!("col2im failed: {e}"))?;
+            }
+            Ok(())
+        })?;
+
+        Ok(RocmStorage {
+            buf: out_buf,
+            dtype: self.dtype,
+            device: self.device.clone(),
+        })
     }
 
     fn avg_pool2d(

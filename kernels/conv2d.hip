@@ -25,7 +25,11 @@ extern "C" __global__ void im2col_f32(
     int h_start = h_out * stride - pad;
     int w_start = w_out * stride - pad;
 
-    int col_stride = H_out * W_out;  // stride in output for each row
+    const int col_hw = H_out * W_out;
+    // Batch-major columns: batch n owns columns [n*col_hw, (n+1)*col_hw).
+    // (Without the n term every batch item collided on the same columns and
+    // the GEMM read uninitialized memory for n >= 1.)
+    int col_stride = N * col_hw;  // stride in output for each row
 
     for (int c = 0; c < C; c++) {
         for (int kh = 0; kh < K_h; kh++) {
@@ -33,7 +37,7 @@ extern "C" __global__ void im2col_f32(
                 int h_in = h_start + kh * dilation;
                 int w_in = w_start + kw * dilation;
                 int row = c * K_h * K_w + kh * K_w + kw;
-                int col_idx = row * col_stride + (h_out * W_out + w_out);
+                int col_idx = row * col_stride + n * col_hw + (h_out * W_out + w_out);
 
                 float val = 0.0f;
                 if (h_in >= 0 && h_in < H && w_in >= 0 && w_in < W) {
@@ -66,7 +70,8 @@ extern "C" __global__ void im2col_f16(
     int h_start = h_out * stride - pad;
     int w_start = w_out * stride - pad;
 
-    int col_stride = H_out * W_out;
+    const int col_hw = H_out * W_out;
+    int col_stride = N * col_hw;  // batch-major columns, see im2col_f32
 
     for (int c = 0; c < C; c++) {
         for (int kh = 0; kh < K_h; kh++) {
@@ -74,7 +79,7 @@ extern "C" __global__ void im2col_f16(
                 int h_in = h_start + kh * dilation;
                 int w_in = w_start + kw * dilation;
                 int row = c * K_h * K_w + kh * K_w + kw;
-                int col_idx = row * col_stride + (h_out * W_out + w_out);
+                int col_idx = row * col_stride + n * col_hw + (h_out * W_out + w_out);
 
                 __half val = __float2half(0.0f);
                 if (h_in >= 0 && h_in < H && w_in >= 0 && w_in < W) {
@@ -110,4 +115,58 @@ extern "C" __global__ void bias_add_f16(
     if (tid >= total) return;
     int c = tid / spatial;
     tensor[tid] = __hadd(tensor[tid], bias[c]);
+}
+
+// col2im: the scatter half of conv_transpose2d (inverse of im2col).
+//
+// T is [N*IH*IW, CO*KH*KW] row-major — produced by a strided-batched GEMM
+// (one [IH*IW, CO*KH*KW] block per batch item). Each output element sums the
+// kernel taps that scatter into it:
+//   out[n,co,a,b] = Σ_{u,v} T[(n*IH+i)*IW + j, co*KH*KW + u*KW + v]
+//     where i = (a + pad - u*dilation)/stride when divisible and in range,
+//     and likewise j for b. Positions never reached (e.g. output_padding
+//     rows) correctly stay 0 because every thread writes its accumulator.
+#define COL2IM_BODY(TY_READ, ACC_T)                                                 \
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;                                \
+    int total = N * CO * OH * OW;                                                   \
+    if (tid >= total) return;                                                       \
+    int b = tid % OW;                                                               \
+    int a = (tid / OW) % OH;                                                        \
+    int co = (tid / (OW * OH)) % CO;                                                \
+    int n = tid / (OW * OH * CO);                                                   \
+    ACC_T acc = 0;                                                                  \
+    for (int u = 0; u < KH; u++) {                                                  \
+        int ra = a + pad - u * dilation;                                            \
+        if (ra < 0 || (ra % stride) != 0) continue;                                 \
+        int i = ra / stride;                                                        \
+        if (i >= IH) continue;                                                      \
+        const TY_READ* t_row = T + ((size_t)(n * IH + i) * IW) * (CO * KH * KW)     \
+                             + co * KH * KW + u * KW;                               \
+        for (int v = 0; v < KW; v++) {                                              \
+            int rb = b + pad - v * dilation;                                        \
+            if (rb < 0 || (rb % stride) != 0) continue;                             \
+            int j = rb / stride;                                                    \
+            if (j >= IW) continue;                                                  \
+            acc += (ACC_T)(float)t_row[(size_t)j * (CO * KH * KW) + v];             \
+        }                                                                           \
+    }
+
+extern "C" __global__ void col2im_f32(
+    const float* __restrict__ T,
+    float* __restrict__ out,
+    int N, int CO, int IH, int IW, int OH, int OW,
+    int KH, int KW, int pad, int stride, int dilation
+) {
+    COL2IM_BODY(float, float)
+    out[tid] = acc;
+}
+
+extern "C" __global__ void col2im_f16(
+    const __half* __restrict__ T,
+    __half* __restrict__ out,
+    int N, int CO, int IH, int IW, int OH, int OW,
+    int KH, int KW, int pad, int stride, int dilation
+) {
+    COL2IM_BODY(__half, float)
+    out[tid] = __float2half(acc);
 }
